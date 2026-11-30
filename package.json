@@ -1,0 +1,315 @@
+{
+  "name": "packer-buddy",
+  "displayName": "Packer Buddy",
+  "description": "Watch Packer builds in code-server or VS Code: one tab per build with the VM's console, serial output, container status, build stage and Packer's output, for QEMU, Proxmox, vSphere/ESXi and Docker builders.",
+  "version": "1.2.0",
+  "publisher": "local",
+  "license": "MIT",
+  "private": true,
+  "engines": {
+    "vscode": "^1.93.0"
+  },
+  "categories": [
+    "Other"
+  ],
+  "main": "./src/extension.js",
+  "extensionKind": [
+    "workspace"
+  ],
+  "activationEvents": [
+    "onStartupFinished"
+  ],
+  "contributes": {
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "packerBuddy",
+          "title": "Packer Buddy",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "packerBuddy": [
+        {
+          "id": "packerBuddy.builds",
+          "name": "Builds",
+          "icon": "media/icon.svg"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "packerBuddy.openBuild",
+        "title": "Open Packer Build",
+        "category": "Packer Buddy",
+        "icon": "$(vm-running)"
+      },
+      {
+        "command": "packerBuddy.openAllBuilds",
+        "title": "Open All Packer Buddy",
+        "category": "Packer Buddy",
+        "icon": "$(multiple-windows)"
+      },
+      {
+        "command": "packerBuddy.refreshBuilds",
+        "title": "Refresh Packer Buddy",
+        "category": "Packer Buddy",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "packerBuddy.closeEndedBuilds",
+        "title": "Close Tabs of Finished Builds",
+        "category": "Packer Buddy",
+        "icon": "$(close-all)"
+      },
+      {
+        "command": "packerBuddy.showLog",
+        "title": "Show Extension Log",
+        "category": "Packer Buddy"
+      },
+      {
+        "command": "packerBuddy.removeCompleted",
+        "title": "Remove from Completed",
+        "category": "Packer Buddy",
+        "icon": "$(close)"
+      },
+      {
+        "command": "packerBuddy.clearCompleted",
+        "title": "Clear Completed Builds",
+        "category": "Packer Buddy",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "packerBuddy.openCompleted",
+        "title": "Open",
+        "category": "Packer Buddy"
+      },
+      {
+        "command": "packerBuddy.openCompletedOutput",
+        "title": "Open Packer Output",
+        "category": "Packer Buddy"
+      },
+      {
+        "command": "packerBuddy.openCompletedTemplate",
+        "title": "Open Template",
+        "category": "Packer Buddy"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "packerBuddy.openAllBuilds",
+          "when": "view == packerBuddy.builds",
+          "group": "navigation@1"
+        },
+        {
+          "command": "packerBuddy.closeEndedBuilds",
+          "when": "view == packerBuddy.builds",
+          "group": "navigation@2"
+        },
+        {
+          "command": "packerBuddy.refreshBuilds",
+          "when": "view == packerBuddy.builds",
+          "group": "navigation@3"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "packerBuddy.openBuild",
+          "when": "view == packerBuddy.builds && viewItem == build",
+          "group": "inline"
+        },
+        {
+          "command": "packerBuddy.removeCompleted",
+          "when": "view == packerBuddy.builds && viewItem == completedBuild",
+          "group": "inline"
+        },
+        {
+          "command": "packerBuddy.openCompletedOutput",
+          "when": "view == packerBuddy.builds && viewItem == completedBuild",
+          "group": "1_open@1"
+        },
+        {
+          "command": "packerBuddy.openCompletedTemplate",
+          "when": "view == packerBuddy.builds && viewItem == completedBuild",
+          "group": "1_open@2"
+        },
+        {
+          "command": "packerBuddy.removeCompleted",
+          "when": "view == packerBuddy.builds && viewItem == completedBuild",
+          "group": "2_remove@1"
+        },
+        {
+          "command": "packerBuddy.clearCompleted",
+          "when": "view == packerBuddy.builds && viewItem == completedSection",
+          "group": "inline"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "packerBuddy.removeCompleted",
+          "when": "false"
+        },
+        {
+          "command": "packerBuddy.openCompleted",
+          "when": "false"
+        },
+        {
+          "command": "packerBuddy.openCompletedOutput",
+          "when": "false"
+        },
+        {
+          "command": "packerBuddy.openCompletedTemplate",
+          "when": "false"
+        }
+      ]
+    },
+    "configuration": {
+      "title": "Packer Buddy",
+      "properties": {
+        "packerBuddy.autoOpen": {
+          "type": "boolean",
+          "default": false,
+          "description": "Open a tab automatically when a new build starts."
+        },
+        "packerBuddy.backlogKiB": {
+          "type": "number",
+          "default": 2048,
+          "description": "How much of an existing serial log or Packer output file to load when a tab opens."
+        },
+        "packerBuddy.buildNameStyle": {
+          "type": "string",
+          "enum": [
+            "path",
+            "prefixed"
+          ],
+          "enumDescriptions": [
+            "Path segments joined with '-': proxmox-linux-ubuntu-24-04",
+            "'<seg1>-<seg2>_<rest>': proxmox-linux_ubuntu-24-04-base, for layouts like <provider>/<family>/<os>/<version>/<variant>"
+          ],
+          "default": "path",
+          "markdownDescription": "How builds are named from their template path. Remote builders (Proxmox, vSphere) find the build VM by this name or its short name (the last three segments, or the part after `_`), so set the templates' `vm_name` to one of them. Exported to terminals as `PACKER_BUDDY_NAME_STYLE`."
+        },
+        "packerBuddy.installCliSymlink": {
+          "type": "boolean",
+          "default": true,
+          "description": "Link ~/.local/bin/packer-buddy to the bundled CLI so every shell can run it."
+        },
+        "packerBuddy.novncPath": {
+          "type": "string",
+          "default": "",
+          "description": "Folder holding noVNC's vnc.html. Empty: $NOVNC_PATH, else the first of /usr/share/novnc, /usr/share/webapps/novnc, /usr/local/share/novnc, /opt/novnc that exists."
+        },
+        "packerBuddy.openBeside": {
+          "type": "boolean",
+          "default": false,
+          "description": "Open build tabs in the editor group beside the active one instead of in it."
+        },
+        "packerBuddy.packerCommandPattern": {
+          "type": "string",
+          "default": "\\bpacker\\b[^|;&]*\\bbuild\\b",
+          "description": "Regular expression for terminal commands whose output is captured as Packer output (needs shell integration)."
+        },
+        "packerBuddy.pollIntervalMs": {
+          "type": "number",
+          "default": 2000,
+          "description": "How often to look for new or finished builds."
+        },
+        "packerBuddy.proxmox.insecure": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Skip TLS verification of the Proxmox API (self-signed certificates). Also `$PROXMOX_INSECURE_SKIP_TLS_VERIFY=true`."
+        },
+        "packerBuddy.proxmox.token": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Proxmox API token secret. Stored in plain text in settings; prefer `$PROXMOX_TOKEN`."
+        },
+        "packerBuddy.proxmox.url": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Proxmox API URL (`https://host:8006/api2/json`), for builds whose packer process doesn't carry one (`-var proxmox_url`, `PKR_VAR_proxmox_url` or `PROXMOX_URL`). Empty: `$PROXMOX_URL` of the editor."
+        },
+        "packerBuddy.proxmox.username": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "Proxmox API token ID (`user@realm!token`). Empty: `$PROXMOX_USERNAME`."
+        },
+        "packerBuddy.proxyUriTemplate": {
+          "type": "string",
+          "default": "",
+          "description": "URL template for reaching a local port from the browser, with {{port}} (e.g. https://{{port}}--main--myworkspace--me.coder.example.com). Empty: $VSCODE_PROXY_URI, then code-server's own port proxy."
+        },
+        "packerBuddy.requirePacker": {
+          "type": "boolean",
+          "default": true,
+          "description": "Only show QEMU VMs started by Packer. Turn off to show every qemu-system process."
+        },
+        "packerBuddy.scrollback": {
+          "type": "number",
+          "default": 20000,
+          "description": "Lines kept in each console pane (serial and Packer)."
+        },
+        "packerBuddy.showBadge": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show the number of running builds as a badge on the Packer Buddy icon in the activity bar."
+        },
+        "packerBuddy.templateRoot": {
+          "type": "string",
+          "default": "auto",
+          "markdownDescription": "Folder name above your templates, used to name builds from the path below it (e.g. `src` names `src/proxmox/linux/ubuntu/24.04` from `proxmox/linux/ubuntu/24.04`). `auto`: the nearest of `src`, `templates` or `packer`, else the git repository root, else the template's last three folders. Exported to terminals as `PACKER_BUDDY_TEMPLATE_ROOT` for the CLI."
+        },
+        "packerBuddy.vncResize": {
+          "type": "string",
+          "enum": [
+            "scale",
+            "remote",
+            "off"
+          ],
+          "default": "scale",
+          "description": "noVNC resize mode: scale the screen to fit, ask the VM to change resolution, or show it 1:1."
+        },
+        "packerBuddy.vsphere.insecure": {
+          "type": "boolean",
+          "default": false,
+          "markdownDescription": "Skip TLS verification of vCenter/ESXi. Also `$VSPHERE_INSECURE=true`."
+        },
+        "packerBuddy.vsphere.password": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "vSphere password. Stored in plain text in settings; prefer `$VSPHERE_PASSWORD`."
+        },
+        "packerBuddy.vsphere.server": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "vCenter or ESXi host (`host[:port]`), for builds whose packer process doesn't carry one (`-var vsphere_server`/`vcenter_server`, `VSPHERE_SERVER` or `GOVC_URL`). Empty: `$VSPHERE_SERVER` of the editor."
+        },
+        "packerBuddy.vsphere.username": {
+          "type": "string",
+          "default": "",
+          "markdownDescription": "vSphere user. Empty: `$VSPHERE_USERNAME`."
+        },
+        "packerBuddy.websockifyPath": {
+          "type": "string",
+          "default": "websockify",
+          "description": "websockify executable."
+        }
+      }
+    }
+  },
+  "scripts": {
+    "package": "mkdir -p dist && vsce package --allow-missing-repository --skip-license -o dist/packer-buddy.vsix",
+    "deploy": "npm run package && code-server --install-extension dist/packer-buddy.vsix --force",
+    "check": "for f in src/*.js bin/packer-buddy.js media/panel.js; do node --check $f || exit 1; done"
+  },
+  "dependencies": {
+    "@xterm/addon-fit": "^0.11.0",
+    "@xterm/xterm": "^6.0.0",
+    "ws": "^8.22.2"
+  },
+  "devDependencies": {
+    "@vscode/vsce": "^4.1.0"
+  }
+}

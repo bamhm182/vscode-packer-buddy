@@ -1,0 +1,5 @@
+#!/bin/sh
+# Runs the packer-buddy CLI with code-server's own Node when launched from a code-server terminal
+# (PACKER_BUDDY_NODE), otherwise with whatever `node` is on PATH.
+self=$(readlink -f "$0")
+exec "${PACKER_BUDDY_NODE:-node}" "$(dirname "$self")/packer-buddy.js" "$@"

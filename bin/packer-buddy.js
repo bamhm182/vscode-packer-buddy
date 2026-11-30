@@ -1,0 +1,315 @@
+#!/usr/bin/env node
+// packer-buddy: list running Packer builds and open their VNC/serial tabs in code-server.
+'use strict';
+
+const fs = require('fs');
+const net = require('net');
+const path = require('path');
+const { findBuilds: findVms, matchVm } = require('../src/discovery');
+const { SOCKET_DIR } = require('../src/ipc');
+const { StageTracker } = require('../src/stages');
+
+const USAGE = `Usage: packer-buddy <command> [options]
+
+Watch Packer VM builds (noVNC + serial console) in code-server tabs.
+
+Commands:
+  list [--json]                 Running builds, their VNC port, serial log and tab state
+  open [<name>] [--all]         Open the build's tab (name: full name or any unique part of it;
+                                may be left out when only one build is running)
+       [--wait <seconds>]       Wait up to <seconds> for a matching build to start first
+       [--focus]                Move focus to the tab (default: keep focus in the terminal)
+  close [<name>] [--all]        Close build tabs
+  terminal --name <title> [--cwd <dir>] [--focus] -- <command...>
+                                Run a command in a new editor terminal with that title
+  log <name> [-n <lines>]       Print the end of the serial log as plain text (ANSI removed)
+       [--packer]               Packer's output instead (when it goes to a file)
+       [--raw]                  Print the raw bytes instead
+  help                          Show this help
+
+Examples:
+  packer-buddy open debian-13 --wait 120
+  packer-buddy log debian-13 -n 50
+`;
+
+function parseArgs(argv) {
+  const opts = { _: [] };
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a === '--') {
+      opts.rest = argv.slice(i + 1);
+      break;
+    }
+    if (a === '--name') {
+      opts.name = argv[++i];
+      continue;
+    }
+    if (a === '--cwd') {
+      opts.cwd = argv[++i];
+      continue;
+    }
+    if (a === '--json' || a === '--all' || a === '--focus' || a === '--raw' || a === '--packer') opts[a.slice(2)] = true;
+    else if (a === '--wait') opts.wait = Number(argv[++i]);
+    else if (a === '-n' || a === '--lines') opts.lines = Number(argv[++i]);
+    else if (a === '-h' || a === '--help') opts._.unshift('help');
+    else opts._.push(a);
+  }
+  return opts;
+}
+
+function fail(msg, code = 1) {
+  process.stderr.write(`packer-buddy: ${msg}\n`);
+  process.exit(code);
+}
+
+// ~~~~~ Talking to the extension ~~~~~
+
+function request(sock, payload, timeoutMs = 20000) {
+  return new Promise((resolve, reject) => {
+    const conn = net.connect(sock);
+    let buf = '';
+    const timer = setTimeout(() => {
+      conn.destroy();
+      reject(new Error('timed out waiting for code-server'));
+    }, timeoutMs);
+    conn.setEncoding('utf8');
+    conn.on('connect', () => conn.write(JSON.stringify(payload) + '\n'));
+    conn.on('data', (d) => (buf += d));
+    conn.on('end', () => {
+      clearTimeout(timer);
+      try {
+        resolve(JSON.parse(buf));
+      } catch (e) {
+        reject(e);
+      }
+    });
+    conn.on('error', (e) => {
+      clearTimeout(timer);
+      reject(e);
+    });
+  });
+}
+
+// This terminal's own window first, then the most recently started code-server window.
+async function findSocket() {
+  const candidates = [];
+  if (process.env.PACKER_BUDDY_SOCKET) candidates.push(process.env.PACKER_BUDDY_SOCKET);
+  try {
+    const others = fs
+      .readdirSync(SOCKET_DIR)
+      .filter((f) => f.endsWith('.sock'))
+      .map((f) => path.join(SOCKET_DIR, f))
+      .map((p) => ({ p, t: fs.statSync(p).mtimeMs }))
+      .sort((a, b) => b.t - a.t)
+      .map((x) => x.p);
+    candidates.push(...others);
+  } catch {
+    /* no dir */
+  }
+  for (const sock of [...new Set(candidates)]) {
+    try {
+      const res = await request(sock, { cmd: 'ping' }, 2000);
+      if (res.ok) return sock;
+    } catch {
+      /* stale */
+    }
+  }
+  return null;
+}
+
+async function requireSocket() {
+  const sock = await findSocket();
+  if (!sock) {
+    fail('cannot reach the Packer Buddy extension. Is code-server open in a browser with the extension installed?');
+  }
+  return sock;
+}
+
+// ~~~~~ Commands ~~~~~
+
+function fmtAge(iso) {
+  const s = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  return h ? `${h}h${String(m).padStart(2, '0')}m` : `${m}m${String(s % 60).padStart(2, '0')}s`;
+}
+
+async function cmdList(opts) {
+  const sock = await findSocket();
+  let list;
+  if (sock) {
+    list = (await request(sock, { cmd: 'list' })).vms;
+  } else {
+    const vms = findVms();
+    const tracker = new StageTracker({ find: () => null });
+    tracker.update(vms);
+    list = vms.map((vm) => ({
+      id: vm.id,
+      name: vm.name,
+      shortName: vm.shortName,
+      kind: vm.kind,
+      pid: vm.pid,
+      container: vm.docker?.containerId ?? null,
+      startedAt: new Date(vm.startedAt).toISOString(),
+      vncPort: vm.vnc?.port ?? null,
+      serialLog: vm.serialLog,
+      packerOutput: vm.packer?.output?.file ?? null,
+      stage: tracker.get(vm.id)?.label ?? null,
+      stageEstimated: tracker.get(vm.id)?.estimated ?? null,
+      template: vm.packer?.template?.dir ?? vm.packer?.cwd ?? null,
+      tabOpen: null,
+      novncUrl: null,
+    }));
+  }
+  if (opts.json) {
+    process.stdout.write(JSON.stringify(list, null, 2) + '\n');
+    return;
+  }
+  if (!list.length) {
+    console.log('No Packer builds are running.');
+    return;
+  }
+  for (const vm of list) {
+    console.log(`${vm.id}${vm.stage ? `  [${vm.stage}${vm.stageEstimated ? ', estimated' : ''}]` : ''}`);
+    const kind = { qemu: 'QEMU', proxmox: 'Proxmox', vsphere: 'vSphere/ESXi', vmware: 'VMware', docker: 'Docker' }[vm.kind] || 'Packer';
+    const where =
+      vm.kind === 'qemu'
+        ? `VNC ${vm.vncPort ? `:${vm.vncPort}` : 'not started'}`
+        : vm.kind === 'proxmox'
+          ? vm.proxmoxVm
+            ? `Proxmox VM ${vm.proxmoxVm.vmid} on ${vm.proxmoxVm.node} (${vm.proxmoxVm.status})`
+            : 'Proxmox VM not found yet'
+          : vm.kind === 'vsphere'
+            ? vm.vsphereVm
+              ? `vSphere VM ${vm.vsphereVm.name} on ${vm.vsphereVm.server} (${vm.vsphereVm.powerState})`
+              : 'vSphere VM not found yet'
+            : vm.kind === 'docker'
+            ? `container ${vm.container ? vm.container.slice(0, 12) : 'not started'}`
+            : '';
+    const tab = vm.tabOpen === null ? 'unknown (extension not reachable)' : vm.tabOpen ? 'open' : 'closed';
+    console.log(`  ${kind} build, up ${fmtAge(vm.startedAt)}, packer pid ${vm.pid}${where ? `, ${where}` : ''}, tab ${tab}`);
+    if (vm.template) console.log(`  template: ${vm.template}`);
+    if (vm.serialLog) console.log(`  serial:   ${vm.serialLog}`);
+    if (vm.packerOutput) console.log(`  packer:   ${vm.packerOutput}`);
+    if (vm.novncUrl) console.log(`  noVNC:    ${vm.novncUrl}`);
+  }
+}
+
+async function cmdOpen(opts) {
+  const sock = await requireSocket();
+  const target = opts._[1];
+  if (opts.wait > 0) {
+    const end = Date.now() + opts.wait * 1000;
+    process.stderr.write(`Waiting up to ${opts.wait}s for ${target ? `"${target}"` : 'a build'} to start...\n`);
+    for (;;) {
+      const vms = findVms();
+      if (opts.all ? vms.length : matchVm(vms, target).vm) break;
+      if (Date.now() > end) fail(`no matching build started within ${opts.wait}s`);
+      await new Promise((r) => setTimeout(r, 1000));
+    }
+  }
+  const res = await request(sock, { cmd: 'open', target, all: !!opts.all, focus: !!opts.focus });
+  if (!res.ok) {
+    fail(`${res.error}${res.candidates?.length ? `\nRunning builds:\n  ${res.candidates.join('\n  ')}` : ''}`);
+  }
+  if (opts.json) return console.log(JSON.stringify(res.opened, null, 2));
+  for (const vm of res.opened) {
+    console.log(`Opened tab for ${vm.id}`);
+    if (vm.novncUrl) console.log(`  noVNC:  ${vm.novncUrl}`);
+    if (vm.serialLog) console.log(`  serial: ${vm.serialLog}`);
+  }
+}
+
+const shellQuote = (a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${String(a).replace(/'/g, `'\\''`)}'`);
+
+async function cmdTerminal(opts) {
+  if (!opts.rest?.length) fail('give the command after --, e.g. packer-buddy terminal --name build -- make');
+  const sock = await requireSocket();
+  const res = await request(sock, {
+    cmd: 'terminal',
+    name: opts.name,
+    cwd: opts.cwd ? path.resolve(opts.cwd) : process.cwd(),
+    command: opts.rest.map(shellQuote).join(' '),
+    focus: !!opts.focus,
+  });
+  if (!res.ok) fail(res.error);
+  console.log(`Started in terminal "${res.name}"`);
+}
+
+async function cmdClose(opts) {
+  const sock = await requireSocket();
+  if (!opts.all && !opts._[1]) fail('give a build name or --all');
+  const res = await request(sock, { cmd: 'close', target: opts._[1], all: !!opts.all });
+  if (!res.ok) fail(res.error);
+  console.log(res.closed.length ? `Closed: ${res.closed.join(', ')}` : 'No matching tabs were open.');
+}
+
+// Removes terminal control sequences and redraw noise so an LLM can read installer output.
+function stripAnsi(text) {
+  return text
+    .replace(/\x1b\[[0-9;?=]*[ -/]*[@-~]/g, '') // CSI
+    .replace(/\x1b\][^\x07\x1b]*(\x07|\x1b\\)/g, '') // OSC
+    .replace(/\x1b[()][0-9A-Za-z]/g, '') // charset
+    .replace(/\x1b[=>78DEHMNOZc]/g, '')
+    .replace(/\r+\n/g, '\n')
+    .replace(/[^\n]*\r(?!\n)/g, '') // carriage-return overwrites: keep the last write
+    .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, '')
+    .replace(/[ \t]+\n/g, '\n')
+    .replace(/\n{3,}/g, '\n\n');
+}
+
+async function cmdLog(opts) {
+  const vms = findVms();
+  const { vm, matches } = matchVm(vms, opts._[1]);
+  if (!vm) {
+    fail(
+      !vms.length
+        ? 'No Packer builds are running.'
+        : `${opts._[1] ? `"${opts._[1]}" does not match exactly one build` : 'several builds are running; name one'}.\nRunning builds:\n  ${(matches.length ? matches : vms).map((v) => v.id).join('\n  ')}`
+    );
+  }
+  const file = opts.packer ? vm.packer?.output?.file : vm.serialLog;
+  if (!file) {
+    fail(opts.packer ? `${vm.id}: Packer's output goes to a terminal, not a file` : `${vm.id} has no serial log file`);
+  }
+  const lines = opts.lines > 0 ? opts.lines : 40;
+  const fd = fs.openSync(file, 'r');
+  const size = fs.fstatSync(fd).size;
+  const want = Math.min(size, Math.max(64 * 1024, lines * 400));
+  const buf = Buffer.alloc(want);
+  fs.readSync(fd, buf, 0, want, size - want);
+  fs.closeSync(fd);
+  if (opts.raw) {
+    process.stdout.write(buf);
+    return;
+  }
+  const text = stripAnsi(buf.toString('utf8'))
+    .split('\n')
+    .filter((l, i, a) => l.trim() || (i > 0 && a[i - 1].trim()));
+  process.stdout.write(text.slice(-lines).join('\n') + '\n');
+}
+
+async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+  const cmd = opts._[0] || 'help';
+  switch (cmd) {
+    case 'list':
+    case 'ls':
+      return cmdList(opts);
+    case 'open':
+      return cmdOpen(opts);
+    case 'terminal':
+      return cmdTerminal(opts);
+    case 'close':
+      return cmdClose(opts);
+    case 'log':
+    case 'tail':
+      return cmdLog(opts);
+    case 'help':
+      return process.stdout.write(USAGE);
+    default:
+      fail(`unknown command "${cmd}"\n\n${USAGE}`, 2);
+  }
+}
+
+main().catch((e) => fail(e.message || String(e)));
