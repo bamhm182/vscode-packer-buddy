@@ -49,7 +49,7 @@
       packages.default = vsix;
       checks.default = vsix;
       devShells.default = pkgs.mkShell {
-        packages = [ pkgs.nodejs pkgs.jq pkgs.curl ];
+        packages = [ pkgs.nodejs pkgs.jq pkgs.curl pkgs.git pkgs.openssh pkgs.git-filter-repo ];
       };
     });
 }
