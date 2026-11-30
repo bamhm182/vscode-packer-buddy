@@ -20,6 +20,9 @@ credentials or other details of the maintainer's own environment in it. Examples
 `example.com`-style placeholders. Never rewrite `main`'s history (no rebase, amend or force
 push): people pull the published repository.
 
+Releases are `v*` tags on `main` (for example `v1.3.0`); a tag publishes a GitHub release with the
+built `.vsix`. Never move or delete a tag once it is pushed.
+
 ## Layout
 
 | Path | Purpose |

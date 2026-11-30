@@ -13,3 +13,4 @@ CLAUDE.md
 .forgejo/**
 flake.nix
 flake.lock
+.github/**

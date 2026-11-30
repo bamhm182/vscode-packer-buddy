@@ -1,0 +1,39 @@
+name: Release
+
+# Builds the extension and publishes a GitHub release when a v* tag is pushed.
+# Tags containing a hyphen (v1.3.0-rc1) are marked as pre-releases.
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Nix
+        uses: cachix/install-nix-action@v31
+
+      # The .vsix carries the tag's version, so the editor shows it
+      - name: Set Version
+        run: |
+          nix develop --command bash -c 'jq --arg version "${GITHUB_REF_NAME#v}" ".version = \$version" package.json > package.json.new'
+          mv package.json.new package.json
+
+      - name: Build Extension
+        run: nix build --print-build-logs
+
+      - name: Create Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          flags=()
+          case "$GITHUB_REF_NAME" in *-*) flags+=(--prerelease) ;; esac
+          gh release create "$GITHUB_REF_NAME" result/*.vsix \
+            --title "$GITHUB_REF_NAME" --generate-notes --verify-tag "${flags[@]}"
