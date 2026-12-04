@@ -25,6 +25,9 @@ Commands:
   log <name> [-n <lines>]       Print the end of the serial log as plain text (ANSI removed)
        [--packer]               Packer's output instead (when it goes to a file)
        [--raw]                  Print the raw bytes instead
+  skill                         Print the agent skill that describes this CLI (SKILL.md)
+  skill install [--dir <dir>]   Copy it to <dir>/packer-buddy/SKILL.md; <dir> defaults to
+                                .claude/skills in the current directory (.agents/skills with --agents)
   help                          Show this help
 
 Examples:
@@ -46,6 +49,14 @@ function parseArgs(argv) {
     }
     if (a === '--cwd') {
       opts.cwd = argv[++i];
+      continue;
+    }
+    if (a === '--dir') {
+      opts.dir = argv[++i];
+      continue;
+    }
+    if (a === '--agents') {
+      opts.agents = true;
       continue;
     }
     if (a === '--json' || a === '--all' || a === '--focus' || a === '--raw' || a === '--packer') opts[a.slice(2)] = true;
@@ -289,6 +300,20 @@ async function cmdLog(opts) {
   process.stdout.write(text.slice(-lines).join('\n') + '\n');
 }
 
+const SKILL = path.join(__dirname, '..', 'skills', 'packer-buddy', 'SKILL.md');
+
+function cmdSkill(opts) {
+  const text = fs.readFileSync(SKILL, 'utf8');
+  if (opts._[1] === undefined) return process.stdout.write(text);
+  if (opts._[1] !== 'install') fail(`unknown skill command "${opts._[1]}" (try "skill" or "skill install")`, 2);
+  const dir = path.resolve(opts.dir || (opts.agents ? '.agents/skills' : '.claude/skills'), 'packer-buddy');
+  fs.mkdirSync(dir, { recursive: true });
+  const file = path.join(dir, 'SKILL.md');
+  const same = fs.existsSync(file) && fs.readFileSync(file, 'utf8') === text;
+  fs.writeFileSync(file, text);
+  console.log(`${same ? 'Already up to date' : 'Installed'}: ${file}`);
+}
+
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const cmd = opts._[0] || 'help';
@@ -305,6 +330,8 @@ async function main() {
     case 'log':
     case 'tail':
       return cmdLog(opts);
+    case 'skill':
+      return cmdSkill(opts);
     case 'help':
       return process.stdout.write(USAGE);
     default:

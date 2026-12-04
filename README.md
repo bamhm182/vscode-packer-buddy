@@ -140,6 +140,45 @@ A snippet for an LLM's instructions:
 > `packer-buddy list` to see the build's stage and `packer-buddy log <build> -n 80` to read
 > its serial console as plain text. Don't start websockify yourself.
 
+### Agent skill
+
+The extension ships a skill (`skills/packer-buddy/SKILL.md`) that tells coding agents what the CLI does and
+how to read a build. Agents don't look inside an extension, so install it into the project:
+
+```sh
+packer-buddy skill install              # ./.claude/skills/packer-buddy/SKILL.md
+packer-buddy skill install --agents     # ./.agents/skills/packer-buddy/SKILL.md
+packer-buddy skill install --dir <dir>  # <dir>/packer-buddy/SKILL.md
+packer-buddy skill                      # just print it
+```
+
+or run **Packer Buddy: Install Agent Skill into Workspace** from the command palette. Commit the installed file and
+run the command again after updating the extension. Project-specific skills (how *your* repository builds
+templates) belong in the project; they can simply tell the agent to use the `packer-buddy` skill for watching builds.
+
+### Standalone ESXi
+
+`vmware-iso` builds with `remote_type = "esx5"` are shown as ESXi builds when the `packer build` process has
+the host's settings (`ESXI_HOST`, `ESXI_USERNAME`, `ESXI_PASSWORD`, `ESXI_INSECURE_SKIP_TLS_VERIFY`, or the
+`VSPHERE_*` equivalents, as environment variables or `-var`s named like `esxi_host`). The console is the VM's WebMKS
+console, the same as for vSphere.
+
+For the serial console, give the VM a file-backed serial port whose file already exists when the VM powers on
+(ESXi leaves the port disconnected otherwise), and make the guest use it (`console=ttyS0`):
+
+```hcl
+vmx_data = {
+  "serial0.present"        = "TRUE"
+  "serial0.startConnected" = "TRUE"
+  "serial0.fileType"       = "file"
+  "serial0.fileName"       = "[datastore1] packer_cache/<vm name>-serial.log"
+}
+```
+
+The extension follows `packer_cache/<vm name>-serial.log` on the VM's datastore through the host's datastore
+file browser, so create that file empty before `packer build` (for example with `curl -T /dev/null` against
+`https://<host>/folder/packer_cache/<vm name>-serial.log?dcPath=ha-datacenter&dsName=<datastore>`).
+
 ## How builds are found and named
 
 Every `packer build` process is a build. Its builder comes from the plugin it starts

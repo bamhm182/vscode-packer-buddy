@@ -1,4 +1,4 @@
-// vSphere builds (the vsphere-iso builder, against a vCenter or a standalone ESXi host): finds
+// vSphere builds (the vsphere-iso builder, or vmware-iso with remote_type esx5; against a vCenter or a standalone ESXi host): finds
 // the VM Packer is building through the vSphere SOAP API (vim25, which ESXi and vCenter both
 // speak; ESXi has no REST API), follows its power state, and hands out WebMKS console tickets
 // for the console proxy (src/consoleproxy.js).
@@ -9,17 +9,18 @@
 
 const fs = require('fs');
 const https = require('https');
+const { DatastoreSerial } = require('./esxiserial');
 
 const POLL_MS = 5000;
 
 // First match wins, per setting: -var name / PKR_VAR_name for each of `vars`, then each of `env`.
 const VARS = {
-  server: { vars: ['vsphere_server', 'vcenter_server'], env: ['VSPHERE_SERVER', 'GOVC_URL'] },
-  username: { vars: ['vsphere_username', 'vcenter_username'], env: ['VSPHERE_USERNAME', 'VSPHERE_USER', 'GOVC_USERNAME'] },
-  password: { vars: ['vsphere_password', 'vcenter_password'], env: ['VSPHERE_PASSWORD', 'GOVC_PASSWORD'] },
+  server: { vars: ['vsphere_server', 'vcenter_server', 'esxi_host', 'esxi_server'], env: ['VSPHERE_SERVER', 'GOVC_URL', 'ESXI_HOST'] },
+  username: { vars: ['vsphere_username', 'vcenter_username', 'esxi_username'], env: ['VSPHERE_USERNAME', 'VSPHERE_USER', 'GOVC_USERNAME', 'ESXI_USERNAME'] },
+  password: { vars: ['vsphere_password', 'vcenter_password', 'esxi_password'], env: ['VSPHERE_PASSWORD', 'GOVC_PASSWORD', 'ESXI_PASSWORD'] },
   insecure: {
-    vars: ['vsphere_insecure', 'vsphere_insecure_connection', 'insecure_connection'],
-    env: ['VSPHERE_INSECURE', 'VSPHERE_ALLOW_UNVERIFIED_SSL', 'GOVC_INSECURE'],
+    vars: ['vsphere_insecure', 'vsphere_insecure_connection', 'insecure_connection', 'esxi_insecure_skip_tls_verify'],
+    env: ['VSPHERE_INSECURE', 'VSPHERE_ALLOW_UNVERIFIED_SSL', 'GOVC_INSECURE', 'ESXI_INSECURE_SKIP_TLS_VERIFY'],
   },
 };
 
@@ -175,7 +176,7 @@ class VimClient {
       const xml = await this._post(
         `<RetrievePropertiesEx><_this type="PropertyCollector">${this.sc.propertyCollector}</_this><specSet>` +
           '<propSet><type>VirtualMachine</type><pathSet>name</pathSet><pathSet>runtime.powerState</pathSet>' +
-          '<pathSet>config.template</pathSet><pathSet>config.createDate</pathSet><pathSet>runtime.host</pathSet></propSet>' +
+          '<pathSet>config.template</pathSet><pathSet>config.createDate</pathSet><pathSet>runtime.host</pathSet><pathSet>config.files.vmPathName</pathSet></propSet>' +
           `<objectSet><obj type="ContainerView">${this.view}</obj><skip>true</skip>` +
           '<selectSet xsi:type="TraversalSpec"><name>view</name><type>ContainerView</type><path>view</path><skip>false</skip></selectSet>' +
           '</objectSet></specSet><options/></RetrievePropertiesEx>'
@@ -190,6 +191,7 @@ class VimClient {
           template: props['config.template'] === 'true',
           createDate: props['config.createDate'] ? Date.parse(props['config.createDate']) : null,
           host: props['runtime.host'],
+          vmPath: props['config.files.vmPathName'],
         };
       });
     });
@@ -231,26 +233,35 @@ class VsphereWatcher {
   update(builds) {
     const live = new Set();
     for (const b of builds) {
-      if (b.kind !== 'vsphere' || !b.packer) continue;
-      live.add(b.id);
+      if ((b.kind !== 'vsphere' && b.kind !== 'vmware') || !b.packer) continue;
       let e = this.entries.get(b.id);
       if (!e || e.packerPid !== b.packer.pid) {
+        // vmware-iso builds against a remote ESXi host (remote_type = "esx5") look like desktop VMware
+        // builds; they count as ESXi when Packer was given ESXi/vSphere connection settings
+        if (b.kind === 'vmware' && !credentials(b.packer)) continue;
         e = { packerPid: b.packer.pid, build: b, info: null, error: null, lastPoll: 0 };
         this.entries.set(b.id, e);
       }
+      live.add(b.id);
       e.build = b;
       if (!e.polling && Date.now() - e.lastPoll >= POLL_MS) this._poll(e);
     }
     for (const [id, e] of this.entries) {
       if (live.has(id)) continue;
       e.endedAt = e.endedAt || Date.now();
+      e.serial?.dispose(); // the log is kept for the panel, it just stops being polled
       if (Date.now() - e.endedAt > 30 * 60 * 1000) this.entries.delete(id);
     }
   }
 
+  /** True when the build is on vCenter/ESXi, so the vSphere console applies to it. */
+  handles(id) {
+    return this.entries.has(id) && !this.entries.get(id).endedAt;
+  }
+
   get(id) {
     const e = this.entries.get(id);
-    return e ? { info: e.info, error: e.error } : null;
+    return e ? { info: e.info, error: e.error, serial: e.serial || null } : null;
   }
 
   /** For the console proxy: a fresh WebMKS URL per connection. */
@@ -261,6 +272,7 @@ class VsphereWatcher {
   }
 
   dispose() {
+    for (const e of this.entries.values()) e.serial?.dispose();
     for (const c of this.clients.values()) c.logout();
     this.clients.clear();
   }
@@ -272,7 +284,7 @@ class VsphereWatcher {
       e.creds = e.creds || credentials(e.build.packer, this.fallback());
       if (!e.creds) {
         e.error =
-          'No vSphere connection settings: set VSPHERE_SERVER, VSPHERE_USERNAME and VSPHERE_PASSWORD for packer, ' +
+          'No ESXi/vSphere connection settings: set ESXI_HOST, ESXI_USERNAME and ESXI_PASSWORD (or VSPHERE_*) for packer, ' +
           'or the packerBuddy.vsphere.* settings';
         return;
       }
@@ -291,6 +303,10 @@ class VsphereWatcher {
           }
         : null;
       e.error = null;
+      // Standalone ESXi: the serial port is a file on the datastore (serial0.fileName in the template)
+      if (e.info && e.info.apiType === 'HostAgent' && e.info.vmPath && !e.serial) {
+        e.serial = new DatastoreSerial(e.creds, e.info.vmPath, `packer_cache/${e.info.name}-serial.log`, this.log);
+      }
     } catch (err) {
       e.error = String(err.message || err);
     } finally {

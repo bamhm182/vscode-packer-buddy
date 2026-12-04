@@ -52,6 +52,13 @@ class CompletedBuilds {
     );
   }
 
+  removeKind(kind) {
+    return this.state.update(
+      KEY,
+      this.list().filter((e) => (e.kind || 'other') !== kind)
+    );
+  }
+
   clear() {
     return this.state.update(KEY, []);
   }

@@ -64,6 +64,11 @@
         "icon": "$(close-all)"
       },
       {
+        "command": "packerBuddy.installAgentSkill",
+        "title": "Install Agent Skill into Workspace",
+        "category": "Packer Buddy"
+      },
+      {
         "command": "packerBuddy.showLog",
         "title": "Show Extension Log",
         "category": "Packer Buddy"
@@ -77,6 +82,12 @@
       {
         "command": "packerBuddy.clearCompleted",
         "title": "Clear Completed Builds",
+        "category": "Packer Buddy",
+        "icon": "$(clear-all)"
+      },
+      {
+        "command": "packerBuddy.clearCompletedGroup",
+        "title": "Clear Completed Builds in This Group",
         "category": "Packer Buddy",
         "icon": "$(clear-all)"
       },
@@ -144,9 +155,18 @@
           "command": "packerBuddy.clearCompleted",
           "when": "view == packerBuddy.builds && viewItem == completedSection",
           "group": "inline"
+        },
+        {
+          "command": "packerBuddy.clearCompletedGroup",
+          "when": "view == packerBuddy.builds && viewItem == completedGroup",
+          "group": "inline"
         }
       ],
       "commandPalette": [
+        {
+          "command": "packerBuddy.clearCompletedGroup",
+          "when": "false"
+        },
         {
           "command": "packerBuddy.removeCompleted",
           "when": "false"
@@ -195,6 +215,11 @@
           "type": "boolean",
           "default": true,
           "description": "Link ~/.local/bin/packer-buddy to the bundled CLI so every shell can run it."
+        },
+        "packerBuddy.vncGrabFocus": {
+          "type": "boolean",
+          "default": false,
+          "description": "Let noVNC move the keyboard focus into the console every time it connects (noVNC's default). Off: the console is only focused when clicked. Applies to new connections after a reload."
         },
         "packerBuddy.novncPath": {
           "type": "string",

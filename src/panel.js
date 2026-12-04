@@ -185,7 +185,7 @@ class BuildPanel {
     } else {
       this._releaseVnc();
       if (build.kind === 'docker') this._pollContainer(build);
-      if (build.kind === 'proxmox' || build.kind === 'vsphere') await this._updateConsole(build);
+      if (build.kind === 'proxmox' || this._isVsphere(build)) await this._updateConsole(build);
     }
     this._postState();
   }
@@ -199,6 +199,21 @@ class BuildPanel {
         this.serial.set({ key: 'none:waiting', label: '', message: 'Waiting for Packer to start the VM…' });
       } else {
         this.serial.set({ key: 'none', label: '', message: 'This VM has no serial log file (no "-serial file:..." argument).' });
+      }
+    } else if (build.esxi) {
+      const vs = this.ctx.vsphere.get(build.id);
+      if (vs?.serial) {
+        this.serial.set({
+          key: `esxi:${vs.serial.id}:${build.pid}`,
+          label: `serial0 of ${vs.info.name} on ESXi ${vs.info.server}, read from [${vs.serial.ds}] ${vs.serial.path}`,
+          capture: vs.serial,
+        });
+      } else {
+        this.serial.set({
+          key: `none:esxi-waiting:${vs?.error || ''}`,
+          label: '',
+          message: vs?.error ? `ESXi: ${vs.error}` : 'Waiting for Packer to create the VM on ESXi…',
+        });
       }
     } else if (build.kind === 'proxmox') {
       const pve = this.ctx.proxmox.get(build.id);
@@ -244,8 +259,8 @@ class BuildPanel {
   // Remote consoles go through the extension's proxy (src/consoleproxy.js), so the browser never
   // talks to Proxmox directly.
   async _updateConsole(build) {
-    const info = (build.kind === 'vsphere' ? this.ctx.vsphere : this.ctx.proxmox).get(build.id)?.info;
-    const running = build.kind === 'vsphere' ? info?.powerState === 'poweredOn' : info?.status === 'running';
+    const info = (this._isVsphere(build) ? this.ctx.vsphere : this.ctx.proxmox).get(build.id)?.info;
+    const running = this._isVsphere(build) ? info?.powerState === 'poweredOn' : info?.status === 'running';
     if (!info || !running || info.template) {
       this.consoleUrl = null;
       return;
@@ -280,6 +295,11 @@ class BuildPanel {
     } finally {
       this.pollingContainer = false;
     }
+  }
+
+  /** vsphere-iso builds, and vmware-iso builds against a standalone ESXi host. */
+  _isVsphere(b) {
+    return b.kind === 'vsphere' || (b.kind === 'vmware' && this.ctx.vsphere.handles(b.id));
   }
 
   /** What the left pane shows: a console in an iframe, the container view, or a message. */
@@ -337,29 +357,31 @@ class BuildPanel {
         autoWidth: true,
       };
     }
-    if (b.kind === 'vsphere') {
+    if (this._isVsphere(b)) {
       const vs = this.ctx.vsphere.get(b.id);
       const info = vs?.info;
+      const esxi = b.esxi || info?.apiType === 'HostAgent';
+      const title = esxi ? 'ESXi console' : 'vSphere console';
+      const where = esxi ? 'ESXi' : 'vCenter';
       if (!info) {
         return {
           mode: 'message',
-          title: 'vSphere console',
-          text: vs?.error ? `vSphere: ${vs.error}` : 'Waiting for Packer to create the VM on vSphere…',
+          title,
+          text: vs?.error ? `${where}: ${vs.error}` : `Waiting for Packer to create the VM on ${where}…`,
         };
       }
-      const where = info.apiType === 'HostAgent' ? 'ESXi' : 'vCenter';
       const sub = `${info.name} (${info.moid}) on ${where} ${info.server} · ${info.powerState}${info.template ? ' (template)' : ''}`;
       if (info.powerState !== 'poweredOn' || info.template) {
         return {
           mode: 'message',
-          title: 'vSphere console',
+          title,
           sub,
           externalUrl: info.uiUrl,
           text: info.template ? 'The VM has been converted to a template.' : `The VM is ${info.powerState === 'poweredOff' ? 'powered off' : info.powerState}.`,
         };
       }
-      if (!this.consoleUrl) return { mode: 'message', title: 'vSphere console', sub, text: 'Starting the console proxy…' };
-      return { mode: 'iframe', title: 'vSphere console', url: this.consoleUrl, sub, hint: 'WebMKS console, proxied through this workspace', autoWidth: false };
+      if (!this.consoleUrl) return { mode: 'message', title, sub, text: 'Starting the console proxy…' };
+      return { mode: 'iframe', title, url: this.consoleUrl, sub, hint: 'WebMKS console, proxied through this workspace', autoWidth: false };
     }
     if (b.kind === 'docker') {
       if (!b.docker?.containerId) return { mode: 'message', title: 'Container', text: 'Waiting for Packer to start the container…' };
@@ -437,7 +459,7 @@ class BuildPanel {
       status: this.running ? 'running' : 'ended',
       kind: b?.kind,
       left: b ? this._left() : null,
-      hasSerial: b ? b.kind === 'qemu' || b.kind === 'proxmox' : true,
+      hasSerial: b ? b.kind === 'qemu' || b.kind === 'proxmox' || !!b.esxi : true,
       vm: b && {
         id: b.id,
         name: b.name,

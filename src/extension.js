@@ -48,13 +48,43 @@ function naming() {
 
 // noVNC's web files: the setting, else the first of the usual install locations that exists.
 const NOVNC_DIRS = ['/usr/share/novnc', '/usr/share/webapps/novnc', '/usr/local/share/novnc', '/opt/novnc', '/snap/novnc/current/usr/share/novnc'];
+let storageDir = null; // the extension's global storage, for the patched noVNC copy
 function novncPath() {
   const configured = config().get('novncPath') || process.env.NOVNC_PATH;
-  if (configured) return configured;
-  return NOVNC_DIRS.find((d) => fs.existsSync(path.join(d, 'vnc.html'))) || NOVNC_DIRS[0];
+  const src = configured || NOVNC_DIRS.find((d) => fs.existsSync(path.join(d, 'vnc.html'))) || NOVNC_DIRS[0];
+  return noFocusNovnc(src) || src;
+}
+
+// noVNC focuses its canvas every time it connects (UI.connectFinished), which pulls the keyboard
+// out of the editor on every reconnect and refresh. So serve a copy without that one call; clicking
+// the console still focuses it. Rebuilt when the original's ui.js changes; null (use the original)
+// if anything about it is unexpected.
+function noFocusNovnc(src) {
+  try {
+    if (!storageDir || config().get('vncGrabFocus')) return null;
+    const ui = path.join(src, 'app', 'ui.js');
+    const st = fs.statSync(ui);
+    const stamp = `2|${src}|${st.size}|${st.mtimeMs}`; // 2: patch version
+    const dest = path.join(storageDir, 'novnc');
+    const stampFile = path.join(dest, '.stamp');
+    if (fs.existsSync(stampFile) && fs.readFileSync(stampFile, 'utf8') === stamp) return dest;
+    const code = fs.readFileSync(ui, 'utf8');
+    // The focus after connecting, and the one when the control bar auto-closes (2 seconds after connecting)
+    const markers = [/(rendered elements\r?\n)(\s*)UI\.rfb\.focus\(\);/, /(\.classList\.remove\("noVNC_open"\);\r?\n)(\s*)UI\.rfb\.focus\(\);(\r?\n\s*\},\r?\n\r?\n\s*toggleControlbar)/];
+    if (!markers.every((m) => m.test(code))) return null;
+    fs.rmSync(dest, { recursive: true, force: true });
+    fs.cpSync(src, dest, { recursive: true, dereference: true });
+    fs.writeFileSync(path.join(dest, 'app', 'ui.js'), markers.reduce((c, m) => c.replace(m, '$1$2// (Packer Buddy: no UI.rfb.focus() here)$3'.replace('$3', m === markers[1] ? '$3' : '')), code));
+    fs.writeFileSync(stampFile, stamp);
+    return dest;
+  } catch {
+    return null;
+  }
 }
 
 function activate(context) {
+  storageDir = context.globalStorageUri.fsPath;
+  fs.mkdirSync(storageDir, { recursive: true });
   const out = vscode.window.createOutputChannel('Packer Buddy');
   const log = (msg) => out.appendLine(`[${new Date().toISOString()}] ${msg}`);
   context.subscriptions.push(out);
@@ -159,6 +189,8 @@ function activate(context) {
     stages.update(vms);
     proxmox.update(vms);
     vsphere.update(vms);
+    // vmware-iso against an ESXi host (remote_type esx5) is a remote-host build, not Workstation
+    for (const v of vms) if (v.kind === 'vmware' && vsphere.handles(v.id)) Object.assign(v, { kind: 'vsphere', esxi: true });
     for (const b of finished) {
       const rebuilt = vms.some((v) => v.id === b.id);
       const info = proxmox.get(b.id)?.info;
@@ -252,6 +284,33 @@ function activate(context) {
       for (const p of [...panels.values()]) if (!p.running) p.close();
     }),
     vscode.commands.registerCommand('packerBuddy.showLog', () => out.show()),
+    vscode.commands.registerCommand('packerBuddy.installAgentSkill', async () => {
+      const folders = vscode.workspace.workspaceFolders || [];
+      if (!folders.length) return vscode.window.showWarningMessage('Open a folder first: the skill is installed into it.');
+      const folder =
+        folders.length === 1
+          ? folders[0]
+          : (await vscode.window.showQuickPick(folders.map((f) => ({ label: f.name, description: f.uri.fsPath, f })), { placeHolder: 'Install the skill into which folder?' }))?.f;
+      if (!folder) return;
+      const dir = (
+        await vscode.window.showQuickPick(
+          [
+            { label: '.claude/skills', description: 'Claude Code' },
+            { label: '.agents/skills', description: 'Other agents that read .agents/skills' },
+          ],
+          { placeHolder: 'Where should the agent skill go?' }
+        )
+      )?.label;
+      if (!dir) return;
+      const target = path.join(folder.uri.fsPath, dir, 'packer-buddy');
+      try {
+        fs.mkdirSync(target, { recursive: true });
+        fs.copyFileSync(path.join(context.extensionPath, 'skills', 'packer-buddy', 'SKILL.md'), path.join(target, 'SKILL.md'));
+      } catch (e) {
+        return vscode.window.showErrorMessage(`Could not install the skill: ${e.message}`);
+      }
+      vscode.window.showInformationMessage(`Installed ${path.join(dir, 'packer-buddy', 'SKILL.md')}. Commit it so your agents (and teammates') find it; run this command again after updating the extension.`);
+    }),
     vscode.commands.registerCommand('packerBuddy.removeCompleted', async (item) => {
       if (!item?.entry) return;
       await history.remove(item.entry.key);
@@ -263,6 +322,20 @@ function activate(context) {
       const ok = await vscode.window.showWarningMessage(`Remove all ${n} completed build${n === 1 ? '' : 's'} from the list?`, { modal: true }, 'Remove');
       if (ok !== 'Remove') return;
       await history.clear();
+      tree.refresh(true);
+    }),
+    vscode.commands.registerCommand('packerBuddy.clearCompletedGroup', async (item) => {
+      const kind = item?.type === 'group' && item.which === 'completed' ? item.kind : null;
+      if (!kind) return;
+      const n = history.list().filter((e) => (e.kind || 'other') === kind).length;
+      if (!n) return;
+      const ok = await vscode.window.showWarningMessage(
+        `Remove ${n} completed ${KIND_GROUP[kind][0]} build${n === 1 ? '' : 's'} from the list?`,
+        { modal: true },
+        'Remove'
+      );
+      if (ok !== 'Remove') return;
+      await history.removeKind(kind);
       tree.refresh(true);
     }),
     vscode.commands.registerCommand('packerBuddy.openCompleted', (arg) => {
@@ -540,6 +613,7 @@ class BuildsTree {
       item.id = `group:${node.which}:${node.kind}`;
       item.iconPath = new vscode.ThemeIcon(icon);
       item.description = String(node.count);
+      item.contextValue = node.which === 'completed' ? 'completedGroup' : 'currentGroup';
       return item;
     }
     if (node.type === 'empty') {
