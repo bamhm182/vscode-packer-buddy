@@ -214,11 +214,12 @@ class ProxmoxWatcher {
     }
   }
 
-  // The build VM must be named after the build: its vm_name is the build's name or short name
-  // (see the packerBuddy.buildNameStyle setting). Packer creates it after it starts, so a running
+  // The build VM is the one named like the template's vm_name (build.hostNames, resolved by
+  // inspect.js; nothing is guessed from the path). Packer creates it after it starts, so a running
   // VM with that name that has been up longer than the build is skipped; newest VM ID wins.
   _identify(build, vms) {
-    const names = new Set([build.shortName, build.name]);
+    const names = new Set(build.hostNames || []);
+    if (!names.size) return null;
     const ageSec = (Date.now() - build.startedAt) / 1000 + 60;
     const candidates = vms.filter(
       (v) => v.type === 'qemu' && !v.template && names.has(v.name) && (v.status !== 'running' || (v.uptime ?? 0) <= ageSec)

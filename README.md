@@ -16,8 +16,10 @@
 >   `insecure` options), which means it will not detect a man-in-the-middle in that mode.
 > - It **proxies VM consoles** through the editor machine, so anyone who can reach the editor's
 >   port proxy can reach those consoles.
-> - It **scans `/proc` and runs commands on your behalf** (for example the Docker *Open shell*
->   action and the `packer-buddy terminal` command).
+> - It **scans `/proc` and runs commands on your behalf**: the Docker *Open shell* action, the
+>   `packer-buddy terminal` command, and the build, init, validate and pre-build commands you
+>   configure, which run through `sh -c` with the environment files you list sourced first. A build
+>   it starts keeps running, detached, after the editor closes.
 > - **vSphere/ESXi support has not been tested against a real vCenter or ESXi host**, only
 >   against a simulator, and Proxmox support only against Proxmox VE 9.
 >
@@ -104,6 +106,11 @@ git tag v1.2.0 && git push origin v1.2.0
   finished, how long they took, their template and Packer output file; click to reopen their tab
   or their Packer output; ✕ removes one, the section's clear-all button removes all. The list
   is kept across reloads.
+- **Templates** (second view in the same sidebar): the Packer templates under the folders in
+  `packerBuddy.templates.roots`, listed by their path below the root, each with the outcome of
+  its latest build (or *building*). Click one to open its `main.pkr.hcl`; ▶ builds it; right-click
+  for *Validate* and, on a root, *Remove Template Root*. See [Templates](#templates) and
+  [Building templates](#building-templates).
 - **Badge**: the number of running builds, on the Packer Buddy icon in the activity bar
   (`packerBuddy.showBadge`).
 - **Status bar**: the number of running builds; click to pick one.
@@ -117,7 +124,12 @@ git tag v1.2.0 && git push origin v1.2.0
 
 ```sh
 packer-buddy list                       # running builds: stage, console, serial log, Packer output
-packer-buddy open ubuntu-24 --wait 300  # wait for the build to start, then open its tab
+packer-buddy build proxmox/linux/debian  # start a template's build (detached) and open its tab
+packer-buddy build --follow              # build the template at or above the current directory, stream its output
+packer-buddy validate                    # packer init + validate in the foreground
+packer-buddy stop ubuntu-24              # Ctrl+C a build Packer Buddy started (again: quit now)
+packer-buddy runs                        # recent builds it started, running or not
+packer-buddy open ubuntu-24 --wait 300  # wait for a build to start, then open its tab
 packer-buddy open --all
 packer-buddy log ubuntu-24 -n 60        # end of the serial console as plain text
 packer-buddy log ubuntu-24 --packer     # end of Packer's output
@@ -135,8 +147,9 @@ build's name. `--json` gives machine-readable output.
 
 A snippet for an LLM's instructions:
 
-> After starting `packer build` in the background, run `packer-buddy open <build> --wait 300`
-> to open a tab with the build's console, serial output and Packer output for the user. Use
+> Start builds with `packer-buddy build <template>`: it keeps running if the editor closes and
+> opens a tab with the build's console, serial output and Packer output for the user. (For a
+> `packer build` you started yourself in the background, run `packer-buddy open <build> --wait 300`.) Use
 > `packer-buddy list` to see the build's stage and `packer-buddy log <build> -n 80` to read
 > its serial console as plain text. Don't start websockify yourself.
 
@@ -179,6 +192,71 @@ The extension follows `packer_cache/<vm name>-serial.log` on the VM's datastore 
 file browser, so create that file empty before `packer build` (for example with `curl -T /dev/null` against
 `https://<host>/folder/packer_cache/<vm name>-serial.log?dcPath=ha-datacenter&dsName=<datastore>`).
 
+## Templates
+
+Point Packer Buddy at the folder(s) that hold your templates:
+
+```jsonc
+// settings.json
+"packerBuddy.templates.roots": ["~/src/images", "/srv/packer"]
+```
+
+or run **Packer Buddy: Add Template Root Folder**. Every folder below a root that contains the
+marker file, `main.pkr.hcl` by default (`packerBuddy.templates.marker`; `*` and `?` match any
+characters, so `*.pkr.hcl` counts every folder that has a Packer file), is a template. No folder
+layout is assumed: a template's place in the list is only its path relative to its root, and
+folders that hold a single subfolder are merged (`a/b/c`) to save clicks. `~` is your home
+directory and a relative root is relative to the first workspace folder. The list updates when a
+marker file is added or removed.
+
+## Building templates
+
+Packer Buddy can start builds itself: ▶ on a template, **Packer Buddy: Build Template** (it uses the
+template of the file you have open, else asks) or `packer-buddy build <template>`. A build
+runs under a small supervisor process that is detached from the editor and the terminal, so it **keeps
+going when the editor closes**; reopen the editor and it is listed again. Its output goes to a log
+file in the per-user state directory (`~/.local/state/packer-buddy/runs/<run>/`; the newest 60 runs
+are kept, none older than 30 days), which is how the tab's Packer pane and stage read it. Ctrl+C behaviour is
+kept: **Stop** (or `packer-buddy stop`) sends one Ctrl+C so Packer cancels and deletes its VM; a second
+makes it quit. A template that is already being built is refused. Because nothing is attached to a
+terminal, Packer's interactive `-on-error=ask` can't prompt; it needs `cleanup` or `abort`.
+
+`<template>` is a path (to the folder or any file in it), the template's path below a root
+(`a/b/c`) or the tail or a unique part of one. The commands are shell commands run in the template's
+folder and are yours to set:
+
+| Setting | Default | |
+| --- | --- | --- |
+| `packerBuddy.build.command` | `packer build .` | The build. For example `packer build -force .` or `sg kvm -c "packer build -force ."` |
+| `packerBuddy.build.initCommand` | `packer init .` | Before every build and validation; empty skips it |
+| `packerBuddy.build.validateCommand` | `packer validate .` | `packer-buddy validate` and *Validate Template* |
+| `packerBuddy.build.envFiles` | `[]` | Files sourced by `sh` (every assignment exported) first, for credentials |
+| `packerBuddy.build.env` | `{}` | Extra variables, after the files |
+| `packerBuddy.build.preBuild` | `[]` | Commands to run first, in order; one that fails stops the build |
+| `packerBuddy.build.vmNameLocals` | `[]` | A local (or `var.x`) holding the VM's name, for templates whose source has no usable `vm_name`. See below |
+
+Pre-build commands see `PACKER_BUDDY_TEMPLATE_DIR`, `PACKER_BUDDY_TEMPLATE_REL` (the path below the
+root), `PACKER_BUDDY_ROOT` and `PACKER_BUDDY_CONFIG_DIR`, which is enough to call a script that,
+say, removes a leftover VM from an interrupted build.
+
+The same keys can live in a **`.packer-buddy.json`** next to (or above) your templates, so the
+setup travels with the repository and the CLI works without an editor. Paths in it are relative to
+the file; settings you have set in the editor win over it. Every such file above a template is
+used, a nearer one's keys winning over a farther one's, so a subfolder's file only needs what
+differs (say, a different `build.command` for one provider):
+
+```json
+{
+  "roots": ["src"],
+  "marker": "main.pkr.hcl",
+  "build": {
+    "command": "packer build -force .",
+    "envFiles": [".env"],
+    "preBuild": ["./scripts/pre-build.sh"]
+  }
+}
+```
+
 ## How builds are found and named
 
 Every `packer build` process is a build. Its builder comes from the plugin it starts
@@ -194,8 +272,17 @@ Builds are named from their template folder (the name is what tabs, the sidebar 
   (`proxmox/linux/ubuntu/24.04/base` → `proxmox-linux-ubuntu-24-04-base`); `prefixed` treats the
   first two parts as a prefix (`proxmox-linux_ubuntu-24-04-base`), and the rest is the short name.
 
-**Remote builders find the build VM by this name**: set the template's `vm_name` to the build's
-name or its short name (the last three parts, or the part after `_` with `prefixed`).
+**Remote builders (Proxmox, vSphere, ESXi) find the build VM by the template's `vm_name`.** The
+extension reads the `vm_name = ...` lines of the template's `source` blocks and evaluates them: a
+string, a reference such as `local.hostname` or `var.name`, `"${local.a}-${var.b}"`, or
+`coalesce(...)` of those, using the values `packer inspect` reports (cached until the template's
+files change; only the values the name needs are used, because the rest of that output can contain
+passwords). The VM named like that, created after the build started, is the build's VM. If a source
+has no `vm_name` that can be evaluated (a function other than `coalesce`, say), name a local or
+variable that holds it in `packerBuddy.build.vmNameLocals`. **Nothing is guessed from folder
+names**: with no name found the VM is not looked up, and the extension log says so. The names found
+show in a build's tooltip and in `packer-buddy list --json` as `vmNames`. This is unrelated to the
+Templates view, which lists templates by their path below the root.
 
 ## Connection settings for remote builders
 
@@ -233,8 +320,8 @@ must be able to reach).
 
 When a vCenter or ESXi host is available, check:
 
-1. `packer-buddy list` shows the build as `vSphere/ESXi` and finds its VM (`vm_name` must match
-   the build name, see above).
+1. `packer-buddy list` shows the build as `vSphere/ESXi` and finds its VM (its `vm_name` must
+   evaluate to a name, see above; the extension log says when it can't).
 2. The console pane connects. If it doesn't, **Packer Buddy: Show Extension Log** shows the
    WebMKS error; the ticket host may need to be reachable, or the subprotocol (`binary`) may
    need changing in `src/consoleproxy.js`.
@@ -268,6 +355,9 @@ user joined the `docker` group.
 
 | Setting | Default | |
 | --- | --- | --- |
+| `packerBuddy.templates.roots` | (none) | Folders that hold your templates |
+| `packerBuddy.templates.marker` | `main.pkr.hcl` | File that marks a folder as a template |
+| `packerBuddy.build.*` | | Commands, environment files and hooks for building (see above) |
 | `packerBuddy.templateRoot` | `auto` | Folder above the templates, for naming builds |
 | `packerBuddy.buildNameStyle` | `path` | `path` or `prefixed` |
 | `packerBuddy.proxmox.*`, `packerBuddy.vsphere.*` | | Connection settings (see above) |
@@ -293,6 +383,8 @@ user joined the `docker` group.
 | `src/extension.js` | Activation, discovery loop, commands, sidebar, status bar, CLI requests |
 | `src/discovery.js` | `/proc` scanning: builds, their builder, QEMU VMs, containers, Packer's output (shared with the CLI) |
 | `src/stages.js` | Build stage from Packer's output or connections |
+| `src/templates.js`, `src/templatesview.js` | Finding templates under the configured roots; the sidebar's Templates view |
+| `src/config.js`, `src/runs.js`, `bin/packer-buddy-run.js` | Build settings and `.packer-buddy.json`; the per-user registry of builds Packer Buddy started; the detached supervisor that runs one |
 | `src/panel.js`, `media/panel.*` | A build's tab |
 | `src/websockify.js`, `src/vncsize.js` | noVNC for local QEMU VMs; their screen size |
 | `src/consoleproxy.js`, `src/vncauth.js` | Proxied Proxmox / vSphere consoles; VNC password auth (DES) |

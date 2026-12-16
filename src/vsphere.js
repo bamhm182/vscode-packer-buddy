@@ -315,11 +315,12 @@ class VsphereWatcher {
   }
 }
 
-// The build VM must be named after the build (its vm_name is the build's name or short name, see
-// the packerBuddy.buildNameStyle setting) and created after Packer started.
+// The build VM is the one named like the template's vm_name (build.hostNames, resolved by
+  // inspect.js; nothing is guessed from the path), created after Packer started.
 function identify(build, vms) {
   const since = build.startedAt - 60 * 1000;
-  const named = vms.filter((v) => (v.name === build.shortName || v.name === build.name) && !v.template);
+  const names = new Set(build.hostNames || []);
+  const named = vms.filter((v) => names.has(v.name) && !v.template);
   const fresh = named.filter((v) => !v.createDate || v.createDate >= since);
   return (fresh.length ? fresh : []).sort((a, b) => (b.createDate || 0) - (a.createDate || 0))[0] || null;
 }

@@ -10,6 +10,10 @@ Packer Buddy is an editor (code-server / VS Code) extension that gives every run
 
 | Command | Does |
 | --- | --- |
+| `packer-buddy build [<template>] [--follow] [--no-open]` | Start a template's build, detached (it survives the editor closing), and have the editor open its tab. `<template>` is a path or the template's path below a template root; omitted, the template at or above the current directory. `--follow` streams the output and exits with the build's exit code |
+| `packer-buddy validate [<template>]` | `packer init` and `packer validate` in the foreground; the exit code is the result |
+| `packer-buddy stop [<run or template>]` | Ctrl+C a build Packer Buddy started, so Packer cancels and deletes its VM (a second `stop` makes it quit at once) |
+| `packer-buddy runs [--json]` | Builds Packer Buddy started, running or finished, with their output files |
 | `packer-buddy list [--json]` | Running builds: name, builder kind, stage, the VM it found, serial log and Packer output files, tab state |
 | `packer-buddy open [<name>] [--all] [--wait <s>] [--focus]` | Open the build's tab. With `--wait` it waits for the build to start first. Focus stays in the terminal unless `--focus` is given |
 | `packer-buddy log <name> [-n <lines>] [--packer] [--raw]` | End of the serial console (ANSI removed), or with `--packer` Packer's output |
@@ -20,8 +24,8 @@ Packer Buddy is an editor (code-server / VS Code) extension that gives every run
 
 ## Typical flow
 
-1. Start the build in the background (`packer build -force .`), so you are told when it ends.
-2. `packer-buddy open <build> --wait 300` opens the tab as soon as Packer starts. It talks to the editor window it runs in (or the most recent one) and fails if no editor with the extension is reachable. `list` and `log` still work without one.
+1. Start the build with `packer-buddy build <template>`. It returns at once and the build keeps running on its own; use `--follow` only when you want to wait for it in that command. (For a `packer build` you started yourself in the background, run `packer-buddy open <build> --wait 300` to open its tab.)
+2. The editor opens the tab as soon as Packer starts, if one is reachable; `list`, `log`, `runs` and `stop` work without one.
 3. While it runs, check the stage with `packer-buddy list` and read output with `packer-buddy log <build> -n 80` and `packer-buddy log <build> --packer -n 80`. Do not poll in a tight loop; every 30 to 60 seconds is plenty, or wait for the background command to finish.
 4. Give the user the console link that `open` / `list` print when they want to watch it themselves.
 
@@ -43,6 +47,6 @@ The stage is read from Packer's own output when it is available (`list` marks it
 
 ## Rules
 
-- Never kill a build or the extension's helper processes with `pkill -f` / `pgrep -f`; stop the background task with your harness's own tool so Packer can delete its VM.
+- Never kill a build or the extension's helper processes with `pkill -f` / `pgrep -f`. Stop a build with `packer-buddy stop` (or, for one you started yourself, your harness's own tool) so Packer can delete its VM.
 - Do not start websockify or noVNC yourself; the extension manages them.
 - Report what the console and Packer's output actually say. Do not guess at causes from the stage alone.

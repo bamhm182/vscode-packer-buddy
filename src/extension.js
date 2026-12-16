@@ -17,6 +17,11 @@ const { CompletedBuilds } = require('./history');
 const { ConsoleProxy } = require('./consoleproxy');
 const { VsphereWatcher } = require('./vsphere');
 const ipc = require('./ipc');
+const { TemplatesTree } = require('./templatesview');
+const { resolveRoot, findTemplateFor } = require('./templates');
+const runs = require('./runs');
+const buildConfig = require('./config');
+const { VmNames } = require('./inspect');
 
 /** @type {Map<string, BuildPanel>} */
 const panels = new Map();
@@ -148,6 +153,52 @@ function activate(context) {
   const treeView = vscode.window.createTreeView('packerBuddy.builds', { treeDataProvider: tree });
   context.subscriptions.push(treeView);
 
+  // ~~~~~ Templates view ~~~~~
+
+  const templateSettings = () => ({
+    roots: (config().get('templates.roots') || []).filter((r) => typeof r === 'string' && r.trim()),
+    marker: config().get('templates.marker') || 'main.pkr.hcl',
+  });
+  const templatesTree = new TemplatesTree({
+    settings: templateSettings,
+    running: () => vms,
+    completed: () => history.list(),
+    runs: () => runs.listRuns(),
+    log,
+  });
+  context.subscriptions.push(vscode.window.createTreeView('packerBuddy.templates', { treeDataProvider: templatesTree }));
+
+  // Rescan when a marker file appears or disappears under a root (debounced), or the settings change.
+  let rescanTimer;
+  let watchers = [];
+  const rescanTemplates = () => {
+    templatesTree.rescan();
+    watchers.forEach((w) => w.dispose());
+    watchers = templatesTree.scan.roots.map((root) => {
+      const w = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.file(root), `**/${templateSettings().marker}`));
+      const later = () => {
+        clearTimeout(rescanTimer);
+        rescanTimer = setTimeout(() => templatesTree.rescan(), 500);
+      };
+      w.onDidCreate(later);
+      w.onDidDelete(later);
+      return w;
+    });
+  };
+  context.subscriptions.push({
+    dispose: () => {
+      clearTimeout(rescanTimer);
+      watchers.forEach((w) => w.dispose());
+    },
+  });
+  context.subscriptions.push(
+    vscode.workspace.onDidChangeConfiguration((e) => {
+      if (e.affectsConfiguration('packerBuddy.templates')) rescanTemplates();
+    }),
+    vscode.workspace.onDidChangeWorkspaceFolders(rescanTemplates)
+  );
+  rescanTemplates();
+
   const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 50);
   status.command = 'packerBuddy.openBuild';
   context.subscriptions.push(status);
@@ -171,15 +222,76 @@ function activate(context) {
     status.show();
   };
 
+  // ~~~~~ Starting builds ~~~~~
+
+  const pendingOpen = new Map(); // template dir -> when to stop waiting for its build to appear
+
+  // The settings the user has set, in the shape src/config.js merges over `.packer-buddy.json`.
+  // Exported to terminals as PACKER_BUDDY_CONFIG so the CLI agrees with the editor.
+  const userSet = (key) => {
+    const i = config().inspect(key);
+    return [i?.workspaceFolderValue, i?.workspaceValue, i?.globalValue].find((v) => v !== undefined);
+  };
+  const configOverrides = () => {
+    const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+    const o = { build: {} };
+    const roots = userSet('templates.roots');
+    if (Array.isArray(roots)) o.roots = roots.map((r) => resolveRoot(r, folder)).filter(Boolean);
+    const marker = userSet('templates.marker');
+    if (typeof marker === 'string' && marker) o.marker = marker;
+    for (const k of ['command', 'initCommand', 'validateCommand', 'env', 'preBuild', 'vmNameLocals']) {
+      const v = userSet(`build.${k}`);
+      if (v !== undefined) o.build[k] = v;
+    }
+    const files = userSet('build.envFiles');
+    if (Array.isArray(files)) o.build.envFiles = files.map((f) => resolveRoot(f, folder)).filter(Boolean);
+    return o;
+  };
+
+  // What each template calls its VM (from `packer inspect`), for remote builders to find it by.
+  const vmNames = new VmNames(log);
+  const vmNameSettings = (dir) => {
+    const cfg = buildConfig.resolve(dir, configOverrides());
+    return { names: cfg.build.vmNameLocals, env: runs.buildEnv(cfg.build).env };
+  };
+  const warmVmName = (dir) => vmNames.ensure(dir, () => vmNameSettings(dir), () => refresh());
+
+  /** The template for a command argument (tree item or template), the active editor's, or a pick. */
+  async function pickTemplate(arg) {
+    const direct = arg?.t || arg?.template || (arg?.file && arg.dir ? arg : null);
+    if (direct) return direct;
+    const roots = templatesTree.scan.roots;
+    const active = vscode.window.activeTextEditor?.document.uri;
+    if (active?.scheme === 'file') {
+      const t = findTemplateFor(active.fsPath, roots, { marker: templateSettings().marker });
+      if (t) return t;
+    }
+    const all = templatesTree.scan.templates;
+    if (!all.length) {
+      const act = await vscode.window.showInformationMessage('No Packer templates found. Choose the folder that holds them.', 'Choose Folder');
+      if (act) vscode.commands.executeCommand('packerBuddy.addTemplateRoot');
+      return undefined;
+    }
+    const multi = roots.length > 1;
+    return (await vscode.window.showQuickPick(all.map((x) => ({ label: x.rel, description: multi ? path.basename(x.root) : undefined, t: x })), { placeHolder: 'Which template?', matchOnDescription: true }))?.t;
+  }
+
   // ~~~~~ Discovery loop ~~~~~
 
   const refresh = () => {
     const prev = vms;
     try {
-      vms = findVms({ requirePacker: config().get('requirePacker'), naming: naming() });
+      vms = findVms({ requirePacker: config().get('requirePacker'), naming: naming(), runs: runs.activeRuns() });
     } catch (e) {
       log(`discovery failed: ${e.message}`);
       return;
+    }
+    // Remote builders find the build VM by the template's vm_name; set before their watchers look
+    for (const v of vms) {
+      const dir = v.packer?.template?.dir ?? v.packer?.cwd;
+      if (!dir || !['proxmox', 'vsphere', 'vmware'].includes(v.kind)) continue;
+      v.hostNames = vmNames.get(dir);
+      warmVmName(dir);
     }
     const runKey = (b) => `${b.id}@${b.pid}`;
     const now = new Set(vms.map(runKey));
@@ -196,6 +308,7 @@ function activate(context) {
       const info = proxmox.get(b.id)?.info;
       history.record(b, rebuilt ? stageBefore.get(b.id) : stages.get(b.id) || stageBefore.get(b.id), {
         proxmoxVm: info ? { vmid: info.vmid, node: info.node } : null,
+        run: runs.findForBuild(b),
       });
       log(`${b.id}: build finished (${stages.get(b.id)?.label ?? 'unknown'})`);
     }
@@ -204,8 +317,18 @@ function activate(context) {
     if (seenIds && config().get('autoOpen')) {
       for (const vm of vms) if (!seenIds.has(vm.id)) openBuild(vm, { preserveFocus: true });
     }
+    // Builds started from here or `packer-buddy build` open their tab as soon as Packer is up
+    for (const [dir, until] of pendingOpen) if (until < Date.now()) pendingOpen.delete(dir);
+    for (const vm of vms) {
+      const dir = vm.packer?.template?.dir ?? vm.packer?.cwd;
+      if (dir && pendingOpen.has(dir) && !panels.has(vm.id)) {
+        pendingOpen.delete(dir);
+        openBuild(vm, { preserveFocus: true });
+      }
+    }
     seenIds = new Set(vms.map((v) => v.id));
     tree.refresh(finished.length > 0);
+    templatesTree.refresh();
     renderStatus();
   };
   // Keeps "completed 5m ago" current.
@@ -266,6 +389,7 @@ function activate(context) {
     if (!arg) return undefined;
     if (typeof arg === 'string') return matchVm(vms, arg).vm;
     if (arg.vm) return arg.vm; // tree item
+    if (arg.build) return arg.build; // tree element
     if (arg.id) return vms.find((v) => v.id === arg.id);
     return undefined;
   };
@@ -310,6 +434,101 @@ function activate(context) {
         return vscode.window.showErrorMessage(`Could not install the skill: ${e.message}`);
       }
       vscode.window.showInformationMessage(`Installed ${path.join(dir, 'packer-buddy', 'SKILL.md')}. Commit it so your agents (and teammates') find it; run this command again after updating the extension.`);
+    }),
+    vscode.commands.registerCommand('packerBuddy.openTemplate', async (arg) => {
+      // A template (from the tree), or a pick among all templates
+      let t = arg?.t || arg?.template || (arg?.file ? arg : null);
+      if (!t) {
+        const all = templatesTree.scan.templates;
+        if (!all.length) {
+          const act = await vscode.window.showInformationMessage('No Packer templates found. Choose the folder that holds them.', 'Choose Folder');
+          if (act) vscode.commands.executeCommand('packerBuddy.addTemplateRoot');
+          return;
+        }
+        const multi = templatesTree.scan.roots.length > 1;
+        const pick = await vscode.window.showQuickPick(
+          all.map((x) => ({ label: x.rel, description: multi ? path.basename(x.root) : undefined, t: x })),
+          { placeHolder: 'Open which template?', matchOnDescription: true }
+        );
+        t = pick?.t;
+      }
+      if (t) vscode.window.showTextDocument(vscode.Uri.file(t.file), { preview: false });
+    }),
+    vscode.commands.registerCommand('packerBuddy.refreshTemplates', rescanTemplates),
+    vscode.commands.registerCommand('packerBuddy.buildTemplate', async (arg) => {
+      const t = await pickTemplate(arg);
+      if (!t) return;
+      const cfg = buildConfig.resolve(t.dir, configOverrides());
+      if (cfg.error) log(`ignoring ${cfg.error}`);
+      try {
+        const run = runs.startRun(t, cfg, { node: process.execPath });
+        pendingOpen.set(t.dir, Date.now() + 10 * 60 * 1000);
+        log(`Started ${t.rel} (run ${run.id}, output ${run.logFile})`);
+        templatesTree.refresh();
+        vscode.window.setStatusBarMessage(`Packer Buddy: building ${t.rel}`, 5000);
+      } catch (e) {
+        vscode.window.showErrorMessage(`Packer Buddy: ${e.message}`);
+      }
+    }),
+    vscode.commands.registerCommand('packerBuddy.validateTemplate', async (arg) => {
+      const t = await pickTemplate(arg);
+      if (!t) return;
+      const term = vscode.window.createTerminal({ name: `Packer validate: ${t.rel}`, cwd: t.dir, iconPath: new vscode.ThemeIcon('check') });
+      term.show(false);
+      term.sendText(`packer-buddy validate .`, true);
+    }),
+    vscode.commands.registerCommand('packerBuddy.stopBuild', async (arg) => {
+      const vm = resolveArg(arg);
+      const active = runs.activeRuns();
+      let run = vm ? runs.findForBuild(vm) : null;
+      if (!run && !vm) {
+        if (!active.length) return vscode.window.showInformationMessage('No builds started by Packer Buddy are running.');
+        run = active.length === 1 ? active[0] : (await vscode.window.showQuickPick(active.map((r) => ({ label: r.templateRel, description: r.id, r })), { placeHolder: 'Stop which build?' }))?.r;
+      }
+      if (!run) return vscode.window.showInformationMessage(vm ? `${vm.shortName} was not started by Packer Buddy; stop it where it runs.` : 'Nothing to stop.');
+      try {
+        runs.stopRun(run);
+        log(`Sent Ctrl+C to ${run.id}`);
+      } catch (e) {
+        vscode.window.showErrorMessage(`Packer Buddy: ${e.message}`);
+      }
+    }),
+    vscode.commands.registerCommand('packerBuddy.removeTemplateRoot', async (node) => {
+      const target = node?.type === 'root' ? node.root : null;
+      if (!target) return;
+      // The setting holds what the user typed ("~/x", a relative path), so compare resolved paths,
+      // and remove the entry from every scope that has it.
+      const folder = vscode.workspace.workspaceFolders?.[0]?.uri.fsPath;
+      const i = config().inspect('templates.roots');
+      const scopes = [
+        [vscode.ConfigurationTarget.Global, i?.globalValue],
+        [vscode.ConfigurationTarget.Workspace, i?.workspaceValue],
+        [vscode.ConfigurationTarget.WorkspaceFolder, i?.workspaceFolderValue],
+      ];
+      let removed = 0;
+      for (const [scope, value] of scopes) {
+        if (!Array.isArray(value)) continue;
+        const kept = value.filter((r) => resolveRoot(r, folder) !== target);
+        if (kept.length === value.length) continue;
+        removed += value.length - kept.length;
+        await config().update('templates.roots', kept.length ? kept : undefined, scope);
+      }
+      if (!removed) vscode.window.showInformationMessage(`${target} is not set in packerBuddy.templates.roots.`);
+    }),
+    vscode.commands.registerCommand('packerBuddy.addTemplateRoot', async () => {
+      const [uri] =
+        (await vscode.window.showOpenDialog({
+          canSelectFolders: true,
+          canSelectFiles: false,
+          canSelectMany: false,
+          openLabel: 'Use as Template Root',
+          title: 'Folder that holds your Packer templates',
+          defaultUri: vscode.workspace.workspaceFolders?.[0]?.uri,
+        })) || [];
+      if (!uri) return;
+      const roots = config().get('templates.roots') || [];
+      if (roots.includes(uri.fsPath)) return;
+      await config().update('templates.roots', [...roots, uri.fsPath], vscode.ConfigurationTarget.Global);
     }),
     vscode.commands.registerCommand('packerBuddy.removeCompleted', async (item) => {
       if (!item?.entry) return;
@@ -365,6 +584,7 @@ function activate(context) {
     id: vm.id,
     name: vm.name,
     shortName: vm.shortName,
+    vmNames: vm.hostNames ?? null,
     kind: vm.kind,
     pid: vm.pid,
     startedAt: new Date(vm.startedAt).toISOString(),
@@ -392,6 +612,11 @@ function activate(context) {
     switch (req.cmd) {
       case 'ping':
         return { ok: true, pid: process.pid, workspace: vscode.workspace.name ?? null };
+      case 'expect':
+        // `packer-buddy build` started a run: open its tab once Packer is up
+        if (!req.templateDir) return { ok: false, error: 'no template given' };
+        pendingOpen.set(req.templateDir, Date.now() + 10 * 60 * 1000);
+        return { ok: true };
       case 'list':
         return { ok: true, vms: vms.map(describe) };
       case 'open': {
@@ -453,12 +678,15 @@ function activate(context) {
     env.replace('PACKER_BUDDY_NAME_STYLE', naming().style);
   };
   exportNaming();
+  const exportConfig = () => env.replace('PACKER_BUDDY_CONFIG', JSON.stringify(configOverrides()));
+  exportConfig();
   context.subscriptions.push(
     vscode.workspace.onDidChangeConfiguration((e) => {
       if (e.affectsConfiguration('packerBuddy.templateRoot') || e.affectsConfiguration('packerBuddy.buildNameStyle')) {
         exportNaming();
         refresh();
       }
+      if (e.affectsConfiguration('packerBuddy.templates') || e.affectsConfiguration('packerBuddy.build')) exportConfig();
     })
   );
   env.prepend('PATH', binDir + path.delimiter);
@@ -639,6 +867,7 @@ class BuildsTree {
       [
         `**${vm.name}**`,
         stage && `Stage: ${stage.label}${stage.estimated ? ' (estimated from connections)' : ''}${stage.detail ? `  \n\`${stage.detail}\`` : ''}`,
+        vm.hostNames?.length && `VM name: \`${vm.hostNames.join('`, `')}\``,
         `Started: ${new Date(vm.startedAt).toLocaleString()} (${duration(Date.now() - vm.startedAt)} ago)`,
         vm.packer?.template && `Template: \`${vm.packer.template.file || vm.packer.template.dir}\``,
         vm.vnc && `VNC: \`${vm.vnc.host}:${vm.vnc.port}\``,
@@ -652,7 +881,7 @@ class BuildsTree {
         .join('\n\n')
     );
     item.iconPath = stageIcon(stage);
-    item.contextValue = 'build';
+    item.contextValue = runs.findForBuild(vm) ? 'buildManaged' : 'build'; // managed: started by Packer Buddy, so it can stop it
     item.command = { command: 'packerBuddy.openBuild', title: 'Open', arguments: [{ id: vm.id }] };
     return item;
   }

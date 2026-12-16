@@ -4,6 +4,8 @@
 
 const KEY = 'completedBuilds';
 const MAX = 200;
+// How a Packer Buddy run ended is known exactly (exit code), unlike a build found by scanning
+const RUN_OUTCOME = { finished: 'finished', failed: 'failed', stopped: 'ended' };
 
 class CompletedBuilds {
   /** @param {import('vscode').Memento} state */
@@ -20,7 +22,7 @@ class CompletedBuilds {
    * Records a build that has just disappeared.
    * @param {object} build from discovery.findBuilds()
    * @param {{ label: string, color: string, stage: string, detail: string } | null} stage final stage
-   * @param {object} extra { proxmoxVm, containerImage }
+   * @param {object} extra { proxmoxVm, run } (run: the Packer Buddy run behind the build, if any)
    */
   record(build, stage, extra = {}) {
     const entry = {
@@ -31,7 +33,8 @@ class CompletedBuilds {
       kind: build.kind,
       startedAt: build.startedAt,
       endedAt: Date.now(),
-      outcome: stage?.stage === 'failed' ? 'failed' : stage?.stage === 'done' && !stage.estimated ? 'finished' : 'ended',
+      outcome: RUN_OUTCOME[extra.run?.status] || (stage?.stage === 'failed' ? 'failed' : stage?.stage === 'done' && !stage.estimated ? 'finished' : 'ended'),
+      runId: extra.run?.id ?? null,
       stage: stage ? { label: stage.label, color: stage.color, detail: stage.detail } : null,
       template: build.packer?.template?.dir ?? build.packer?.cwd ?? null,
       templateFile: build.packer?.template?.file ?? null,

@@ -428,9 +428,14 @@ function findBuilds(options = {}) {
 
   for (const p of procs.values()) {
     if (!isPacker(p) || !p.argv.includes('build') || isPacker(procs.get(p.st.ppid))) continue;
-    const cwd = readCwd(p.pid);
-    const template = findPackerTemplate(p.argv, cwd);
-    const output = findPackerOutput(p.pid);
+    // A build Packer Buddy started: its supervisor's shell is an ancestor of packer (or is packer).
+    // That gives the output file and template even when the process hides its own (sg, other groups).
+    const ancestors = new Set([p.pid]);
+    for (let q = procs.get(p.st.ppid); q && !ancestors.has(q.pid); q = procs.get(q.st.ppid)) ancestors.add(q.pid);
+    const run = (options.runs || []).find((r) => r.packerPid && ancestors.has(r.packerPid)) || null;
+    const cwd = readCwd(p.pid) || (run ? run.templateDir : null);
+    const template = findPackerTemplate(p.argv, cwd) || (run ? { dir: run.templateDir, file: run.templateFile } : null);
+    const output = findPackerOutput(p.pid) || (run?.logFile && isRegularFile(run.logFile) ? { file: run.logFile, via: 'packer-buddy' } : null);
     const desc = descendants(p.pid);
 
     let kind = 'other';
@@ -476,7 +481,7 @@ function findBuilds(options = {}) {
       forwardedPorts: qemuProc ? parseForwardedPorts(qemuProc.argv) : [],
       serialLog: qemuProc ? parseSerial(qemuProc.argv, readCwd(qemuProc.pid) || cwd) : null,
       docker,
-      packer: { pid: p.pid, cwd, command: p.argv.join(' '), template, output },
+      packer: { pid: p.pid, cwd, command: p.argv.join(' '), template, output, runId: run?.id ?? null },
     });
   }
 
@@ -582,7 +587,7 @@ function matchVm(vms, query) {
   // "-", "_" and "." are interchangeable, so names from either naming style match.
   const norm = (s) => String(s).toLowerCase().replace(/[_.]/g, '-');
   const q = norm(query);
-  const exact = vms.filter((v) => [v.id, v.name, v.shortName].some((s) => norm(s) === q));
+  const exact = vms.filter((v) => [v.id, v.name, v.shortName, ...(v.hostNames || [])].some((s) => s && norm(s) === q));
   if (exact.length === 1) return { vm: exact[0], matches: exact };
   const partial = vms.filter((v) => norm(v.id).includes(q));
   return { vm: partial.length === 1 ? partial[0] : undefined, matches: partial };

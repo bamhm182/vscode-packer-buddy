@@ -8,12 +8,23 @@ const path = require('path');
 const { findBuilds: findVms, matchVm } = require('../src/discovery');
 const { SOCKET_DIR } = require('../src/ipc');
 const { StageTracker } = require('../src/stages');
+const { resolve: resolveConfig } = require('../src/config');
+const { resolveTemplate } = require('../src/templates');
+const runs = require('../src/runs');
 
 const USAGE = `Usage: packer-buddy <command> [options]
 
 Watch Packer VM builds (noVNC + serial console) in code-server tabs.
 
 Commands:
+  build [<template>]            Start a build that keeps running if the editor closes. <template> is a
+                                path (folder or any file in it), its path below a template root, or
+                                part of one; default: the template at or above the current directory
+       [--follow]               Stream the output and exit with the build's exit code
+       [--no-open]              Don't open the build's tab in the editor
+  validate [<template>]         Run packer init and validate in the foreground (exit code = result)
+  stop [<name>]                 Stop a build Packer Buddy started, like Ctrl+C (twice: quit now)
+  runs [--json]                 Recent builds Packer Buddy started, running or not
   list [--json]                 Running builds, their VNC port, serial log and tab state
   open [<name>] [--all]         Open the build's tab (name: full name or any unique part of it;
                                 may be left out when only one build is running)
@@ -59,7 +70,7 @@ function parseArgs(argv) {
       opts.agents = true;
       continue;
     }
-    if (a === '--json' || a === '--all' || a === '--focus' || a === '--raw' || a === '--packer') opts[a.slice(2)] = true;
+    if (a === '--json' || a === '--all' || a === '--follow' || a === '--no-open' || a === '--focus' || a === '--raw' || a === '--packer') opts[a.slice(2)] = true;
     else if (a === '--wait') opts.wait = Number(argv[++i]);
     else if (a === '-n' || a === '--lines') opts.lines = Number(argv[++i]);
     else if (a === '-h' || a === '--help') opts._.unshift('help');
@@ -300,6 +311,117 @@ async function cmdLog(opts) {
   process.stdout.write(text.slice(-lines).join('\n') + '\n');
 }
 
+// ~~~~~ Starting builds ~~~~~
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const ENDED_WORD = { finished: 'finished', failed: 'failed', stopped: 'stopped', lost: 'lost (its supervisor disappeared)' };
+
+// Finds the template named on the command line and the configuration that applies to it.
+function templateAndConfig(arg) {
+  const asPath = arg && fs.existsSync(path.resolve(arg)) ? path.resolve(arg) : process.cwd();
+  const cfg0 = resolveConfig(asPath);
+  const res = resolveTemplate(arg, cfg0.roots, { marker: cfg0.marker });
+  if (res.candidates) {
+    fail(`"${arg}" matches ${res.candidates.length} templates; be more specific:\n  ${res.candidates.slice(0, 15).map((t) => t.rel).join('\n  ')}${res.candidates.length > 15 ? '\n  ...' : ''}`);
+  }
+  if (res.error) fail(res.error);
+  const cfg = resolveConfig(res.template.dir);
+  if (cfg.error) process.stderr.write(`packer-buddy: ignoring ${cfg.error}\n`);
+  return { template: res.template, cfg };
+}
+
+async function followRun(run) {
+  let pos = 0;
+  const drain = () => {
+    const size = fs.statSync(run.logFile).size;
+    if (size <= pos) return;
+    const fd = fs.openSync(run.logFile, 'r');
+    const buf = Buffer.alloc(size - pos);
+    fs.readSync(fd, buf, 0, buf.length, pos);
+    fs.closeSync(fd);
+    pos = size;
+    process.stdout.write(buf);
+  };
+  let cur = run;
+  for (;;) {
+    cur = runs.readRun(run.dir) || cur;
+    drain();
+    if (!runs.ACTIVE.has(cur.status)) break;
+    if (cur.status === 'running' && !runs.isAlive(cur.supervisorPid)) cur = runs.listRuns().find((r) => r.id === run.id) || cur;
+    await sleep(500);
+  }
+  drain();
+  process.exitCode = cur.status === 'finished' ? 0 : cur.exitCode || 1;
+}
+
+async function cmdBuild(opts) {
+  const { template, cfg } = templateAndConfig(opts._[1]);
+  let run;
+  try {
+    run = runs.startRun(template, cfg, { node: process.env.PACKER_BUDDY_NODE || process.execPath });
+  } catch (e) {
+    fail(e.message);
+  }
+  // Have the editor open the build's tab as soon as Packer starts (it keeps running either way)
+  let tab = false;
+  if (!opts['no-open']) {
+    const sock = await findSocket();
+    if (sock) tab = !!(await request(sock, { cmd: 'expect', templateDir: template.dir }).catch(() => ({}))).ok;
+  }
+  if (opts.json) {
+    const { spec, ...info } = run;
+    console.log(JSON.stringify({ ...info, tabWillOpen: tab }, null, 2));
+  } else {
+    console.log(`Started ${template.rel} (run ${run.id})`);
+    console.log(`  output: ${run.logFile}`);
+    console.log(`  ${tab ? 'its tab opens in the editor when Packer starts' : 'no editor reachable (or --no-open); it keeps running on its own'}`);
+    console.log(`  stop:   packer-buddy stop ${run.id}`);
+  }
+  if (opts.follow) {
+    console.log('');
+    await followRun(run);
+  }
+}
+
+async function cmdValidate(opts) {
+  const { template, cfg } = templateAndConfig(opts._[1]);
+  const { env, problems } = runs.buildEnv(cfg.build);
+  problems.forEach((p) => process.stderr.write(`warning: ${p}\n`));
+  const { spawnSync } = require('child_process');
+  console.log(`Validating ${template.rel}`);
+  for (const command of [cfg.build.initCommand, cfg.build.validateCommand].filter(Boolean)) {
+    const r = spawnSync('sh', ['-c', command], { cwd: template.dir, env, stdio: 'inherit' });
+    if (r.status !== 0) process.exit(r.status ?? 1);
+  }
+}
+
+function cmdStop(opts) {
+  const active = runs.activeRuns();
+  const hits = runs.matchRuns(active, opts._[1]);
+  if (!active.length) fail('no builds started by Packer Buddy are running.');
+  if (hits.length !== 1) {
+    fail(`${opts._[1] ? `"${opts._[1]}" does not match exactly one build` : 'several builds are running; name one'}.\nRunning:\n  ${(hits.length ? hits : active).map((r) => `${r.id}  (${r.templateRel})`).join('\n  ')}`);
+  }
+  try {
+    runs.stopRun(hits[0]);
+  } catch (e) {
+    fail(e.message);
+  }
+  console.log(`Sent Ctrl+C to ${hits[0].id}; Packer is cleaning up. Run stop again to make it quit immediately.`);
+}
+
+function cmdRuns(opts) {
+  const list = runs.listRuns().slice(0, 30);
+  if (opts.json) return console.log(JSON.stringify(list.map(({ spec, ...r }) => r), null, 2));
+  if (!list.length) return console.log('No builds have been started by Packer Buddy.');
+  for (const r of list) {
+    const state = runs.ACTIVE.has(r.status) ? `running ${fmtAge(new Date(r.startedAt).toISOString())}` : `${ENDED_WORD[r.status] || r.status} ${fmtAge(new Date(r.endedAt || r.startedAt).toISOString())} ago`;
+    console.log(`${r.id}  [${state}]${r.exitCode ? ` exit ${r.exitCode}` : ''}`);
+    console.log(`  template: ${r.templateRel}`);
+    console.log(`  output:   ${r.logFile}`);
+  }
+}
+
 const SKILL = path.join(__dirname, '..', 'skills', 'packer-buddy', 'SKILL.md');
 
 function cmdSkill(opts) {
@@ -318,6 +440,14 @@ async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const cmd = opts._[0] || 'help';
   switch (cmd) {
+    case 'build':
+      return cmdBuild(opts);
+    case 'validate':
+      return cmdValidate(opts);
+    case 'stop':
+      return cmdStop(opts);
+    case 'runs':
+      return cmdRuns(opts);
     case 'list':
     case 'ls':
       return cmdList(opts);

@@ -31,6 +31,8 @@ built `.vsix`. Never move or delete a tag once it is pushed.
 | `src/extension.js` | Activation, discovery loop, commands, sidebar, status bar, CLI requests |
 | `src/discovery.js` | `/proc` scanning for builds, builders, QEMU VMs, containers, Packer output |
 | `src/stages.js` | Build stage from Packer's output or connections |
+| `src/templates.js`, `src/templatesview.js` | Templates under the configured roots (`packerBuddy.templates.*`); the sidebar's Templates view. `templates.js` has no VS Code imports, so the CLI can use it |
+| `src/config.js`, `src/runs.js`, `bin/packer-buddy-run.js` | Build settings (`packerBuddy.build.*`, `.packer-buddy.json`); the registry of builds Packer Buddy started (per-user state dir, no VS Code imports); the detached supervisor that runs one. The supervisor must keep working with the editor closed |
 | `src/panel.js`, `media/panel.*` | A build's tab (webview) |
 | `src/websockify.js`, `src/vncsize.js` | noVNC for local QEMU VMs |
 | `src/consoleproxy.js`, `src/vncauth.js` | Proxied Proxmox / vSphere consoles |
@@ -46,4 +48,6 @@ built `.vsix`. Never move or delete a tag once it is pushed.
   window afterwards. `dist/`, `node_modules/` and `*.vsix` are git-ignored.
 - Nothing environment-specific belongs in the source: hosts, credentials and paths come from the
   `packer build` process, extension settings or the editor's environment.
+- Nothing may assume how a user's template folders are organised: a template is a folder with the
+  marker file, and its place in a list is its path below a configured root, nothing more.
 - Keep the README accurate when behaviour or settings change.

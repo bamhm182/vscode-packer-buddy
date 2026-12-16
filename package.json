@@ -35,6 +35,11 @@
           "id": "packerBuddy.builds",
           "name": "Builds",
           "icon": "media/icon.svg"
+        },
+        {
+          "id": "packerBuddy.templates",
+          "name": "Templates",
+          "icon": "media/icon.svg"
         }
       ]
     },
@@ -105,6 +110,47 @@
         "command": "packerBuddy.openCompletedTemplate",
         "title": "Open Template",
         "category": "Packer Buddy"
+      },
+      {
+        "command": "packerBuddy.openTemplate",
+        "title": "Open Packer Template",
+        "category": "Packer Buddy"
+      },
+      {
+        "command": "packerBuddy.refreshTemplates",
+        "title": "Refresh Templates",
+        "category": "Packer Buddy",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "packerBuddy.addTemplateRoot",
+        "title": "Add Template Root Folder",
+        "category": "Packer Buddy",
+        "icon": "$(new-folder)"
+      },
+      {
+        "command": "packerBuddy.removeTemplateRoot",
+        "title": "Remove Template Root",
+        "category": "Packer Buddy",
+        "icon": "$(close)"
+      },
+      {
+        "command": "packerBuddy.buildTemplate",
+        "title": "Build Template",
+        "category": "Packer Buddy",
+        "icon": "$(play)"
+      },
+      {
+        "command": "packerBuddy.validateTemplate",
+        "title": "Validate Template",
+        "category": "Packer Buddy",
+        "icon": "$(check)"
+      },
+      {
+        "command": "packerBuddy.stopBuild",
+        "title": "Stop Build",
+        "category": "Packer Buddy",
+        "icon": "$(debug-stop)"
       }
     ],
     "menus": {
@@ -123,12 +169,22 @@
           "command": "packerBuddy.refreshBuilds",
           "when": "view == packerBuddy.builds",
           "group": "navigation@3"
+        },
+        {
+          "command": "packerBuddy.addTemplateRoot",
+          "when": "view == packerBuddy.templates",
+          "group": "navigation@1"
+        },
+        {
+          "command": "packerBuddy.refreshTemplates",
+          "when": "view == packerBuddy.templates",
+          "group": "navigation@2"
         }
       ],
       "view/item/context": [
         {
           "command": "packerBuddy.openBuild",
-          "when": "view == packerBuddy.builds && viewItem == build",
+          "when": "view == packerBuddy.builds && viewItem =~ /^build/",
           "group": "inline"
         },
         {
@@ -160,6 +216,41 @@
           "command": "packerBuddy.clearCompletedGroup",
           "when": "view == packerBuddy.builds && viewItem == completedGroup",
           "group": "inline"
+        },
+        {
+          "command": "packerBuddy.removeTemplateRoot",
+          "when": "view == packerBuddy.templates && viewItem == templateRoot",
+          "group": "9_remove"
+        },
+        {
+          "command": "packerBuddy.buildTemplate",
+          "when": "view == packerBuddy.templates && viewItem == template",
+          "group": "inline@1"
+        },
+        {
+          "command": "packerBuddy.buildTemplate",
+          "when": "view == packerBuddy.templates && viewItem == template",
+          "group": "1_run@1"
+        },
+        {
+          "command": "packerBuddy.validateTemplate",
+          "when": "view == packerBuddy.templates && viewItem == template",
+          "group": "1_run@2"
+        },
+        {
+          "command": "packerBuddy.openTemplate",
+          "when": "view == packerBuddy.templates && viewItem == template",
+          "group": "2_open@1"
+        },
+        {
+          "command": "packerBuddy.stopBuild",
+          "when": "view == packerBuddy.builds && viewItem == buildManaged",
+          "group": "inline@2"
+        },
+        {
+          "command": "packerBuddy.stopBuild",
+          "when": "view == packerBuddy.builds && viewItem == buildManaged",
+          "group": "3_stop@1"
         }
       ],
       "commandPalette": [
@@ -182,6 +273,10 @@
         {
           "command": "packerBuddy.openCompletedTemplate",
           "when": "false"
+        },
+        {
+          "command": "packerBuddy.removeTemplateRoot",
+          "when": "false"
         }
       ]
     },
@@ -198,6 +293,53 @@
           "default": 2048,
           "description": "How much of an existing serial log or Packer output file to load when a tab opens."
         },
+        "packerBuddy.build.command": {
+          "type": "string",
+          "default": "packer build .",
+          "markdownDescription": "Command that builds a template, run with `sh -c` in the template's folder. Wrap or extend it for your setup, e.g. `packer build -force .` or `sg kvm -c \"packer build -force .\"`. Add `-force` only if rebuilds should replace existing artifacts."
+        },
+        "packerBuddy.build.env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "Extra environment variables for the commands (after the files)."
+        },
+        "packerBuddy.build.envFiles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Files sourced by `sh` before the commands run (every assignment is exported), for connection settings and secrets that should stay out of settings. `~` and paths relative to the first workspace folder work."
+        },
+        "packerBuddy.build.initCommand": {
+          "type": "string",
+          "default": "packer init .",
+          "description": "Run before every build and validation. Empty: skip."
+        },
+        "packerBuddy.build.preBuild": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Commands run, in order, before init and the build, in the template's folder; one that fails stops the build. They see `PACKER_BUDDY_TEMPLATE_DIR`, `PACKER_BUDDY_TEMPLATE_REL` and `PACKER_BUDDY_ROOT`."
+        },
+        "packerBuddy.build.validateCommand": {
+          "type": "string",
+          "default": "packer validate .",
+          "description": "Command that validates a template (`packer-buddy validate`, Validate Template)."
+        },
+        "packerBuddy.build.vmNameLocals": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Proxmox and vSphere builds find their VM by the `vm_name` in the template's `source` blocks (read from the files, with references such as `local.hostname` evaluated through `packer inspect`). For a template whose source has no `vm_name` that can be evaluated, name a local or variable here (`hostname`, `var.name`): the first one `packer inspect` reports as non-empty is used as well. Nothing is guessed from folder names; with no name the VM is not looked up."
+        },
         "packerBuddy.buildNameStyle": {
           "type": "string",
           "enum": [
@@ -209,17 +351,12 @@
             "'<seg1>-<seg2>_<rest>': proxmox-linux_ubuntu-24-04-base, for layouts like <provider>/<family>/<os>/<version>/<variant>"
           ],
           "default": "path",
-          "markdownDescription": "How builds are named from their template path. Remote builders (Proxmox, vSphere) find the build VM by this name or its short name (the last three segments, or the part after `_`), so set the templates' `vm_name` to one of them. Exported to terminals as `PACKER_BUDDY_NAME_STYLE`."
+          "markdownDescription": "How builds are named from their template path, for tabs, the sidebar and the CLI. It has no effect on finding a build's VM on Proxmox or vSphere, which uses the template's `vm_name` (see `packerBuddy.build.vmNameLocals`). Exported to terminals as `PACKER_BUDDY_NAME_STYLE`."
         },
         "packerBuddy.installCliSymlink": {
           "type": "boolean",
           "default": true,
           "description": "Link ~/.local/bin/packer-buddy to the bundled CLI so every shell can run it."
-        },
-        "packerBuddy.vncGrabFocus": {
-          "type": "boolean",
-          "default": false,
-          "description": "Let noVNC move the keyboard focus into the console every time it connects (noVNC's default). Off: the console is only focused when clicked. Applies to new connections after a reload."
         },
         "packerBuddy.novncPath": {
           "type": "string",
@@ -286,6 +423,24 @@
           "default": "auto",
           "markdownDescription": "Folder name above your templates, used to name builds from the path below it (e.g. `src` names `src/proxmox/linux/ubuntu/24.04` from `proxmox/linux/ubuntu/24.04`). `auto`: the nearest of `src`, `templates` or `packer`, else the git repository root, else the template's last three folders. Exported to terminals as `PACKER_BUDDY_TEMPLATE_ROOT` for the CLI."
         },
+        "packerBuddy.templates.marker": {
+          "type": "string",
+          "default": "main.pkr.hcl",
+          "markdownDescription": "File name that marks a folder as a template. `*` and `?` match any characters, so `*.pkr.hcl` treats every folder with a Packer file as a template."
+        },
+        "packerBuddy.templates.roots": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": [],
+          "markdownDescription": "Folders that hold your Packer templates. Every folder below a root that contains the marker file (`packerBuddy.templates.marker`) is a template, listed by its path below the root. No folder layout is assumed. `~` is your home directory; a relative path is relative to the first workspace folder."
+        },
+        "packerBuddy.vncGrabFocus": {
+          "type": "boolean",
+          "default": false,
+          "description": "Let noVNC move the keyboard focus into the console every time it connects (noVNC's default). Off: the console is only focused when clicked. Applies to new connections after a reload."
+        },
         "packerBuddy.vncResize": {
           "type": "string",
           "enum": [
@@ -322,12 +477,19 @@
           "description": "websockify executable."
         }
       }
-    }
+    },
+    "viewsWelcome": [
+      {
+        "view": "packerBuddy.templates",
+        "contents": "Packer Buddy finds your templates under a root folder: every folder inside it that holds a `main.pkr.hcl`.\n[Choose Template Folder](command:packerBuddy.addTemplateRoot)\nOr set `packerBuddy.templates.roots`.",
+        "when": "!packerBuddy.hasTemplateRoots"
+      }
+    ]
   },
   "scripts": {
     "package": "mkdir -p dist && vsce package --allow-missing-repository --skip-license -o dist/packer-buddy.vsix",
     "deploy": "npm run package && code-server --install-extension dist/packer-buddy.vsix --force",
-    "check": "for f in src/*.js bin/packer-buddy.js media/panel.js; do node --check $f || exit 1; done"
+    "check": "for f in src/*.js bin/packer-buddy.js bin/packer-buddy-run.js media/panel.js; do node --check $f || exit 1; done"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.11.0",
